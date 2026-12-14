@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { preview, getSettings, updateSettings, listReleaseNotes, openRepository, openWebsite, platform, quicklook } = vi.hoisted(() => ({
@@ -65,6 +65,7 @@ vi.mock("$lib/updater/store.svelte", () => ({
 }));
 
 import { clearHistory } from "$lib/history/api";
+import { previewTheme } from "./api";
 import SettingsView from "./SettingsView.svelte";
 
 const settings = () => ({
@@ -337,4 +338,68 @@ it("keeps clear failures in the modal for retry and restores focus after cancel"
   await fireEvent.click(trigger);
   await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   await waitFor(() => expect(document.activeElement).toBe(trigger));
+});
+
+describe("appearance settings", () => {
+  it("renders visual theme cards, updates selection immediately, and keeps active focus on ArrowRight", async () => {
+    vi.mocked(previewTheme).mockClear();
+    updateSettings.mockClear();
+    render(SettingsView, { props: { initialTab: "appearance", onclose() {}, oncleared() {}, onquickstart() {} } });
+
+    const group = await screen.findByRole("radiogroup", { name: "Theme" });
+    expect(group).toBeTruthy();
+    const systemRadio = within(group).getByRole("radio", { name: "Follow system" });
+    const lightRadio = within(group).getByRole("radio", { name: "Light" });
+    const darkRadio = within(group).getByRole("radio", { name: "Dark" });
+
+    expect(systemRadio.getAttribute("aria-checked")).toBe("true");
+    expect(lightRadio.getAttribute("aria-checked")).toBe("false");
+    expect(darkRadio.getAttribute("aria-checked")).toBe("false");
+
+    await fireEvent.click(darkRadio);
+    expect(previewTheme).toHaveBeenCalledWith("dark");
+    await waitFor(() => expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({ theme: "dark" })));
+    expect(darkRadio.getAttribute("aria-checked")).toBe("true");
+
+    const appearanceTab = screen.getByRole("tab", { name: "Appearance" });
+    appearanceTab.focus();
+    await fireEvent.keyDown(appearanceTab, { key: "ArrowRight" });
+    await waitFor(() => expect(document.activeElement).toBe(darkRadio));
+    expect(darkRadio.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("renders localized theme card labels for Simplified Chinese", async () => {
+    getSettings.mockResolvedValueOnce({ ...settings(), language: "zh-CN" });
+    render(SettingsView, { props: { initialTab: "appearance", onclose() {}, oncleared() {}, onquickstart() {} } });
+
+    const group = await screen.findByRole("radiogroup", { name: "主题" });
+    expect(within(group).getByRole("radio", { name: "跟随系统" })).toBeTruthy();
+    expect(within(group).getByRole("radio", { name: "浅色" })).toBeTruthy();
+    expect(within(group).getByRole("radio", { name: "深色" })).toBeTruthy();
+  });
+
+  it("keeps language as a dropdown selector while omitting the empty footer toolbar", async () => {
+    const { container } = render(SettingsView, { props: { initialTab: "appearance", onclose() {}, oncleared() {}, onquickstart() {} } });
+
+    const languageTrigger = await screen.findByRole("button", { name: "Language" });
+    expect(languageTrigger.getAttribute("aria-haspopup")).toBe("listbox");
+    expect(container.querySelector(".settings-toolbar")).toBeNull();
+  });
+
+  it("switches macOS tray click behavior with a segmented control", async () => {
+    platform.value = "macos";
+    updateSettings.mockClear();
+    render(SettingsView, { props: { initialTab: "general", onclose() {}, oncleared() {}, onquickstart() {} } });
+
+    const group = await screen.findByRole("radiogroup", { name: "Clicking the tray icon" });
+    expect(group).toBeTruthy();
+    const quickRadio = within(group).getByRole("radio", { name: "Quick panel" });
+    const mainRadio = within(group).getByRole("radio", { name: "Main window" });
+    expect(quickRadio.getAttribute("aria-checked")).toBe("true");
+    expect(mainRadio.getAttribute("aria-checked")).toBe("false");
+
+    await fireEvent.click(mainRadio);
+    await waitFor(() => expect(updateSettings).toHaveBeenCalledWith(expect.objectContaining({ tray_click_action: "history" })));
+    expect(mainRadio.getAttribute("aria-checked")).toBe("true");
+  });
 });

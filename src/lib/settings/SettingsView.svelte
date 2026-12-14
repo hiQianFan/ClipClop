@@ -1,7 +1,17 @@
 <script lang="ts">
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { AlertDialog, Tabs } from "bits-ui";
-  import { ArrowLeft } from "@lucide/svelte";
+  import {
+    ArrowLeft,
+    CircleArrowDown,
+    History,
+    Info,
+    Keyboard,
+    Palette,
+    ShieldCheck,
+    SlidersHorizontal,
+    type LucideIcon,
+  } from "@lucide/svelte";
   import Icon from "@iconify/svelte/dist/OfflineIcon.svelte";
   import githubIcon from "@iconify-icons/simple-icons/github";
   import { clearHistory } from "$lib/history/api";
@@ -14,6 +24,7 @@
   import { updateStore } from "$lib/updater/store.svelte";
   import { effectiveLocale, formatNumber, localizedError, setLanguagePreference, t } from "$lib/i18n/index.svelte";
   import GeneralSettings from "./GeneralSettings.svelte";
+  import AppearanceSettings from "./AppearanceSettings.svelte";
   import ShortcutSettings from "./ShortcutSettings.svelte";
   import UpdateSettings from "./UpdateSettings.svelte";
   import PermissionSettings from "./PermissionSettings.svelte";
@@ -21,6 +32,15 @@
   type Tab = "general" | "history" | "appearance" | "shortcuts" | "permissions" | "updates" | "about";
   const platform: ShortcutPlatform = currentPlatform();
   const tabs: Tab[] = platform === "macos" ? ["general", "history", "appearance", "shortcuts", "permissions", "updates", "about"] : ["general", "history", "appearance", "shortcuts", "updates", "about"];
+  const tabIcons: Record<Tab, LucideIcon> = {
+    general: SlidersHorizontal,
+    history: History,
+    appearance: Palette,
+    shortcuts: Keyboard,
+    permissions: ShieldCheck,
+    updates: CircleArrowDown,
+    about: Info,
+  };
 
   let { initialTab = "general", focusPermission = false, onclose, oncleared, onquickstart, onenterdemo }: { initialTab?: Tab; focusPermission?: boolean; onclose: () => void; oncleared: () => void; onquickstart: () => void; onenterdemo?: () => Promise<void> } = $props();
   let settings = $state<Settings | null>(null);
@@ -51,16 +71,6 @@
   const historyLimitItems = $derived([
     ...[100, 500, 1000, 5000].map((count) => ({ value: String(count), label: t("settings.items", { count: formatNumber(count) }) })),
     { value: "none", label: t("settings.unlimited") },
-  ]);
-  const themeItems = $derived([
-    { value: "system", label: t("settings.followSystem") },
-    { value: "light", label: t("settings.light") },
-    { value: "dark", label: t("settings.dark") },
-  ]);
-  const languageItems = $derived([
-    { value: "system", label: t("settings.languageSystem") },
-    { value: "zh-CN", label: t("settings.languageChinese") },
-    { value: "en", label: t("settings.languageEnglish") },
   ]);
 
 
@@ -117,11 +127,11 @@
     await tick();
     const settingsContent = document.querySelector<HTMLElement>('.settings-content[data-state="active"]');
     const first = settingsContent?.querySelector<HTMLElement>(
-      'input:not([disabled]), select:not([disabled]), button:not([disabled]), [tabindex="0"]',
+      'input:not([disabled]), select:not([disabled]), button:not([disabled]):not([tabindex="-1"]), [tabindex="0"]',
     );
     const target = first ?? sectionHeading;
     target?.focus();
-    target?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    target?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
   }
 
   async function onNavKeydown(event: KeyboardEvent) {
@@ -144,7 +154,7 @@
     event.stopPropagation();
     const target = navButtons[tabs.indexOf(tab)];
     target?.focus();
-    target?.scrollIntoView({ block: "nearest" });
+    target?.scrollIntoView?.({ block: "nearest" });
   }
 
   async function save(): Promise<boolean> {
@@ -285,8 +295,9 @@
   <Tabs.Root class="settings-body" value={tab} onValueChange={(value) => selectTab(value as Tab)} orientation="vertical" activationMode="automatic" loop={true}>
     <Tabs.List class={`settings-nav${navFocusRing ? " tab-focus" : ""}`} aria-label={t("settings.categories")}>
       {#each tabs as navTab, index}
+        {@const NavIcon = tabIcons[navTab]}
         {#if navTab === "updates"}<span class="nav-separator" aria-hidden="true"></span>{/if}
-        <Tabs.Trigger bind:ref={navButtons[index]} value={navTab} class={tab === navTab ? "active" : ""} onkeydown={onNavKeydown}>{t(navTab === "permissions" ? "settings.permissionsNav" : `settings.${navTab}` as "settings.general")}</Tabs.Trigger>
+        <Tabs.Trigger bind:ref={navButtons[index]} value={navTab} class={tab === navTab ? "active" : ""} onkeydown={onNavKeydown}><NavIcon size={15} strokeWidth={1.85} aria-hidden="true" /><span>{t(navTab === "permissions" ? "settings.permissionsNav" : `settings.${navTab}` as "settings.general")}</span></Tabs.Trigger>
       {/each}
     </Tabs.List>
     {#each tabs as panelTab}
@@ -296,18 +307,30 @@
           <GeneralSettings bind:settings {platform} {onquickstart} ondemo={() => confirmDemo = true} onerror={(message) => status = message} bind:heading={sectionHeading} />
         {:else if panelTab === "history"}
           <h1 bind:this={sectionHeading} id="settings-section-title" tabindex="-1">{t("settings.history")}</h1>
-          <div class="row"><span><strong>{t("settings.retention")}</strong><small>{t("settings.retentionHelp")}</small></span><AppSelect value={settings.retention_days === null ? "none" : String(settings.retention_days)} items={retentionItems} ariaLabel={t("settings.retention")} onchange={(value) => settings!.retention_days = value === "none" ? null : Number(value) as Settings["retention_days"]} /></div>
-          <div class="row"><span><strong>{t("settings.historyLimit")}</strong><small>{t("settings.historyLimitHelp")}</small></span><AppSelect value={settings.history_limit === null ? "none" : String(settings.history_limit)} items={historyLimitItems} ariaLabel={t("settings.historyLimit")} onchange={(value) => settings!.history_limit = value === "none" ? null : Number(value) as Settings["history_limit"]} /></div>
-          <div class="row setting-row"><span><strong id="move-used-label">{t("settings.moveUsedToTop")}</strong><small id="move-used-help">{t("settings.moveUsedToTopHelp")}</small></span><label class="switch"><input type="checkbox" role="switch" aria-labelledby="move-used-label" aria-describedby="move-used-help" bind:checked={settings.move_used_to_top} /><span class="switch-track"></span></label></div>
-          <div class="row setting-row"><span><strong id="restore-pos-label">{t("settings.restoreBrowsePosition")}</strong><small id="restore-pos-help">{t("settings.restoreBrowsePositionHelp")}</small></span><label class="switch"><input type="checkbox" role="switch" aria-labelledby="restore-pos-label" aria-describedby="restore-pos-help" bind:checked={settings.restore_browse_position} /><span class="switch-track"></span></label></div>
-          <div class="row setting-row"><span><strong id="preserve-search-label">{t("settings.preserveSearchConditions")}</strong><small id="preserve-search-help">{t("settings.preserveSearchConditionsHelp")}</small></span><label class="switch"><input type="checkbox" role="switch" aria-labelledby="preserve-search-label" aria-describedby="preserve-search-help" bind:checked={settings.preserve_search_conditions} /><span class="switch-track"></span></label></div>
-          <div class="row setting-row"><span><strong id="trim-whitespace-label">{t("settings.trimWhitespace")}</strong><small id="trim-whitespace-help">{t("settings.trimWhitespaceHelp")}</small></span><label class="switch"><input type="checkbox" role="switch" aria-labelledby="trim-whitespace-label" aria-describedby="trim-whitespace-help" bind:checked={settings.trim_whitespace} /><span class="switch-track"></span></label></div>
-          {#if settings.retention_days === null || settings.history_limit === null}<p class="retention-warning">{t("settings.retentionWarning")}</p>{/if}
-          <div class="row"><span><strong>{t("settings.data")}</strong><small>{t("settings.dataHelp")}</small></span><button bind:this={clearTrigger} class="danger" onclick={requestClear}>{t("settings.clearAll")}</button></div>
+          <section class="settings-group" aria-labelledby="history-group-retention">
+            <h2 id="history-group-retention">{t("settings.historyGroupRetention")}</h2>
+            <div class="row"><span><strong>{t("settings.retention")}</strong><small>{t("settings.retentionHelp")}</small></span><AppSelect value={settings.retention_days === null ? "none" : String(settings.retention_days)} items={retentionItems} ariaLabel={t("settings.retention")} onchange={(value) => settings!.retention_days = value === "none" ? null : Number(value) as Settings["retention_days"]} /></div>
+            <div class="row"><span><strong>{t("settings.historyLimit")}</strong><small>{t("settings.historyLimitHelp")}</small></span><AppSelect value={settings.history_limit === null ? "none" : String(settings.history_limit)} items={historyLimitItems} ariaLabel={t("settings.historyLimit")} onchange={(value) => settings!.history_limit = value === "none" ? null : Number(value) as Settings["history_limit"]} /></div>
+            {#if settings.retention_days === null || settings.history_limit === null}<p class="retention-warning">{t("settings.retentionWarning")}</p>{/if}
+          </section>
+          <section class="settings-group" aria-labelledby="history-group-behavior">
+            <h2 id="history-group-behavior">{t("settings.historyGroupBehavior")}</h2>
+            <div class="row setting-row"><span><strong id="move-used-label">{t("settings.moveUsedToTop")}</strong><small id="move-used-help">{t("settings.moveUsedToTopHelp")}</small></span><label class="switch"><input type="checkbox" role="switch" aria-labelledby="move-used-label" aria-describedby="move-used-help" bind:checked={settings.move_used_to_top} /><span class="switch-track"></span></label></div>
+            <div class="row setting-row"><span><strong id="restore-pos-label">{t("settings.restoreBrowsePosition")}</strong><small id="restore-pos-help">{t("settings.restoreBrowsePositionHelp")}</small></span><label class="switch"><input type="checkbox" role="switch" aria-labelledby="restore-pos-label" aria-describedby="restore-pos-help" bind:checked={settings.restore_browse_position} /><span class="switch-track"></span></label></div>
+            <div class="row setting-row"><span><strong id="preserve-search-label">{t("settings.preserveSearchConditions")}</strong><small id="preserve-search-help">{t("settings.preserveSearchConditionsHelp")}</small></span><label class="switch"><input type="checkbox" role="switch" aria-labelledby="preserve-search-label" aria-describedby="preserve-search-help" bind:checked={settings.preserve_search_conditions} /><span class="switch-track"></span></label></div>
+            <div class="row setting-row"><span><strong id="trim-whitespace-label">{t("settings.trimWhitespace")}</strong><small id="trim-whitespace-help">{t("settings.trimWhitespaceHelp")}</small></span><label class="switch"><input type="checkbox" role="switch" aria-labelledby="trim-whitespace-label" aria-describedby="trim-whitespace-help" bind:checked={settings.trim_whitespace} /><span class="switch-track"></span></label></div>
+          </section>
+          <div class="settings-data-group">
+            <div class="row"><span><strong>{t("settings.data")}</strong><small>{t("settings.dataHelp")}</small></span><button bind:this={clearTrigger} class="danger" onclick={requestClear}>{t("settings.clearAll")}</button></div>
+          </div>
         {:else if panelTab === "appearance"}
-          <h1 bind:this={sectionHeading} id="settings-section-title" tabindex="-1">{t("settings.appearance")}</h1>
-          <div class="row"><span><strong>{t("settings.theme")}</strong><small>{t("settings.appearanceHelp")}</small></span><AppSelect value={settings.theme} items={themeItems} ariaLabel={t("settings.theme")} onchange={changeTheme} /></div>
-          <div class="row"><span><strong>{t("settings.language")}</strong><small>{t("settings.languageHelp")}</small></span><AppSelect value={settings.language} items={languageItems} ariaLabel={t("settings.language")} onchange={changeLanguage} /></div>
+          <AppearanceSettings
+            theme={settings.theme}
+            language={settings.language}
+            onthemechange={changeTheme}
+            onlanguagechange={changeLanguage}
+            bind:heading={sectionHeading}
+          />
         {:else if panelTab === "shortcuts"}
           <ShortcutSettings {settings} {platform} onerror={(message) => status = message} bind:heading={sectionHeading} />
         {:else if panelTab === "permissions"}
@@ -324,7 +347,6 @@
     </Tabs.Content>
     {/each}
   </Tabs.Root>
-  <ActionToolbar class="settings-toolbar" />
   <ConfirmDialog open={confirmClear} title={t("settings.clearConfirm")} description={t("settings.clearConfirmHelp")}
     action={t("settings.clear")} busy={clearing} error={clearError}
     onopenchange={(open) => { if (open) requestClear(); else cancelClear(); }}
@@ -341,18 +363,20 @@
 </div>
 
 <style>
-  .settings-shell{grid-column:1/-1;grid-row:1/4;min-height:0;display:grid;grid-template-rows:48px minmax(0,1fr) 49px}.settings-header{display:flex;align-items:center;padding:0 14px;border-bottom:1px solid var(--hairline)}.back-button{height:30px;padding:0 8px!important;display:flex;align-items:center;gap:5px;border:1px solid transparent;color:var(--text-2);font-size:var(--fs-ui)}.back-button:hover{border-color:color-mix(in srgb,var(--hairline) 60%,transparent);color:var(--text-2);background:color-mix(in srgb,var(--bg-hover) 65%,transparent)}.back-button:active{border-color:var(--hairline);background:var(--bg-selected)}.back-button strong{font-size:inherit;font-weight:600}.header-status{min-width:0;margin-left:auto;overflow:hidden;color:var(--text-3);font-size:var(--fs-ui);text-overflow:ellipsis;white-space:nowrap}button{padding:8px 10px;border-radius:var(--radius-md);color:var(--text-2);background:transparent;font-size:var(--fs-ui);line-height:1.4}button:hover{color:var(--text-1);background:var(--bg-hover)}button:focus-visible{outline:2px solid var(--text-1);outline-offset:2px}.row{min-height:68px;padding-block:12px;display:flex;align-items:center;justify-content:space-between;gap:24px;border-bottom:1px solid var(--hairline)}.row>span{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:3px}strong{font-size:var(--fs-body)}small{color:var(--text-3);font-size:var(--fs-ui);line-height:1.4}.about,.loading{height:100%;display:grid;place-content:center;justify-items:center;gap:8px;text-align:center}.about{position:relative}.about img{width:88px;height:88px}.about h2,.about p{margin:0}.about p{color:var(--text-2);font-size:var(--fs-ui)}.about-links{display:flex;align-items:center;gap:4px}.website{display:flex;align-items:center;gap:6px}.brand-mark{width:16px;height:16px;background:currentColor;mask:url('/clipclop-mark.svg') center/contain no-repeat;-webkit-mask:url('/clipclop-mark.svg') center/contain no-repeat}.github{width:32px;height:32px;padding:0;display:grid;place-items:center}.log-door{position:absolute;bottom:8px;left:50%;transform:translateX(-50%);min-height:0;padding:4px 8px;color:var(--text-3);font-size:var(--fs-meta);font-weight:400;opacity:.7}.log-door:hover{color:var(--text-2);background:transparent;opacity:1}.danger{color:var(--danger)}.danger:hover:not(:disabled){color:var(--danger-on);background:var(--danger-fill)}button:disabled{opacity:.45;cursor:not-allowed}button:disabled:hover{background:transparent}.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+  .settings-shell{grid-column:1/-1;grid-row:1/4;min-height:0;display:grid;grid-template-rows:48px minmax(0,1fr)}.settings-header{display:flex;align-items:center;padding:0 14px;border-bottom:1px solid var(--hairline)}.back-button{height:30px;padding:0 8px!important;display:flex;align-items:center;gap:5px;border:1px solid transparent;color:var(--text-2);font-size:var(--fs-ui)}.back-button:hover{border-color:color-mix(in srgb,var(--hairline) 60%,transparent);color:var(--text-2);background:color-mix(in srgb,var(--bg-hover) 65%,transparent)}.back-button:active{border-color:var(--hairline);background:var(--bg-selected)}.back-button strong{font-size:inherit;font-weight:600}.header-status{min-width:0;margin-left:auto;overflow:hidden;color:var(--text-3);font-size:var(--fs-ui);text-overflow:ellipsis;white-space:nowrap}button{padding:8px 10px;border-radius:var(--radius-md);color:var(--text-2);background:transparent;font-size:var(--fs-ui);line-height:1.4}button:hover{color:var(--text-1);background:var(--bg-hover)}button:focus-visible{outline:2px solid var(--text-1);outline-offset:2px}.row{min-height:68px;padding-block:12px;display:flex;align-items:center;justify-content:space-between;gap:24px;border-bottom:1px solid var(--hairline)}.row>span{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:3px}strong{font-size:var(--fs-body)}small{color:var(--text-3);font-size:var(--fs-ui);line-height:1.4}.settings-group{margin-top:16px}.settings-group h2{margin:0;padding-bottom:6px;border-bottom:1px solid var(--hairline);color:var(--text-2);font-size:var(--fs-ui);font-weight:600}.settings-data-group{margin-top:20px;border-top:1px solid var(--hairline)}.about,.loading{height:100%;display:grid;place-content:center;justify-items:center;gap:8px;text-align:center}.about{position:relative}.about img{width:88px;height:88px}.about h2,.about p{margin:0}.about p{color:var(--text-2);font-size:var(--fs-ui)}.about-links{display:flex;align-items:center;gap:4px}.website{display:flex;align-items:center;gap:6px}.brand-mark{width:16px;height:16px;background:currentColor;mask:url('/clipclop-mark.svg') center/contain no-repeat;-webkit-mask:url('/clipclop-mark.svg') center/contain no-repeat}.github{width:32px;height:32px;padding:0;display:grid;place-items:center}.log-door{position:absolute;bottom:8px;left:50%;transform:translateX(-50%);min-height:0;padding:4px 8px;color:var(--text-3);font-size:var(--fs-meta);font-weight:400;opacity:.7}.log-door:hover{color:var(--text-2);background:transparent;opacity:1}.danger{border-color:color-mix(in srgb,var(--danger) 35%,var(--hairline));color:var(--danger)}.danger:hover:not(:disabled){border-color:var(--danger-fill);color:var(--danger-on);background:var(--danger-fill)}button:disabled{opacity:.45;cursor:not-allowed}button:disabled:hover{background:transparent}.visually-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
   .nav-separator{height:1px;margin:8px 6px;background:var(--hairline)}
   /* Setting-row contract: text zone flexes (rule above), action zone is protected
      and never compresses. Every row's action lives in one of these. */
-  .row>button{flex:none}
-  /* Unified action-button sizing across every section (ghost per DESIGN.md). */
+  .row>button{flex:none;border:1px solid var(--hairline)}
+  /* Unified action-button sizing across every section. */
   .row>button{min-height:32px;padding:0 12px;white-space:nowrap}
   .switch{position:relative;flex:none;width:44px;height:44px;cursor:pointer}.switch input{position:absolute;width:1px;height:1px;margin:-1px;padding:0;overflow:hidden;clip:rect(0,0,0,0);clip-path:inset(50%);white-space:nowrap}.switch-track{position:absolute;left:4px;top:12px;width:36px;height:20px;border:1px solid color-mix(in srgb,var(--text-2) 42%,var(--bg-selected));border-radius:var(--radius-pill);background:var(--bg-selected);transition:background var(--dur-fast) ease-out,border-color var(--dur-fast) ease-out}.switch-track:after{content:"";position:absolute;left:1px;top:1px;width:16px;height:16px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.22);transition:transform var(--dur-fast) ease-out}.switch input:checked+.switch-track{border-color:var(--action);background:var(--action)}.switch input:checked+.switch-track:after{transform:translateX(16px);background:var(--action-on)}.switch input:focus-visible+.switch-track{outline:2px solid var(--text-2);outline-offset:3px}.switch:hover .switch-track{border-color:var(--text-2)}.switch:hover input:checked+.switch-track{border-color:var(--action)}.retention-warning{margin:10px 0;padding:9px 11px;border-radius:var(--radius-md);color:var(--text-2);background:var(--bg-raised);font-size:var(--fs-ui);line-height:1.5}@media(prefers-reduced-motion:reduce){.switch-track,.switch-track:after{transition:none}}@media(forced-colors:active){.switch-track{border:1px solid ButtonText;background:Canvas}.switch-track:after{background:ButtonText}.switch input:checked+.switch-track{background:Highlight}.switch input:checked+.switch-track:after{background:HighlightText}}
   .settings-shell :global(.settings-body){grid-row:2;min-height:0;display:grid;grid-template-columns:clamp(168px,22%,192px) minmax(0,1fr)}
   .settings-shell :global(.settings-nav){display:flex;flex-direction:column;gap:3px;padding:14px 12px;border-right:1px solid var(--hairline)}
-  .settings-shell :global(.settings-nav button){min-height:40px;padding:0 12px;border:0;border-radius:var(--radius-md);color:var(--text-2);background:transparent;text-align:left;font-size:var(--fs-body);font-weight:600;line-height:1.4}
+  .settings-shell :global(.settings-nav button){min-height:40px;padding:0 12px;display:flex;align-items:center;gap:9px;border:0;border-radius:var(--radius-md);color:var(--text-2);background:transparent;text-align:left;font-size:var(--fs-body);font-weight:600;line-height:1.4}
+  .settings-shell :global(.settings-nav button svg){flex:none;color:var(--text-3);transition:color var(--dur-fast) var(--ease-out)}
   .settings-shell :global(.settings-nav button:hover),.settings-shell :global(.settings-nav button.active){color:var(--text-1);background:var(--bg-hover)}
+  .settings-shell :global(.settings-nav button:hover svg),.settings-shell :global(.settings-nav button.active svg){color:var(--text-1)}
   .settings-shell :global(.settings-nav button.active){background:var(--bg-selected)}
   .settings-shell :global(.settings-nav button:focus-visible){outline:none}
   .settings-shell :global(.settings-nav.tab-focus button:focus-visible){box-shadow:inset 0 0 0 2px var(--text-1)}

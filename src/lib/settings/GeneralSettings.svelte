@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import AppSelect from "$lib/components/AppSelect.svelte";
+  import { Columns2, Rows3 } from "@lucide/svelte";
+  import SegmentedControl from "$lib/components/SegmentedControl.svelte";
   import { getPreviewCapability, type PreviewCapability } from "$lib/history/api";
   import { localizedError, t } from "$lib/i18n/index.svelte";
   import { openQuicklookInstallPage, type Settings, type TrayClickAction } from "./api";
@@ -18,8 +19,8 @@
   let previewCapability = $state<PreviewCapability>({ provider: "unavailable", reason: "detection_failed", version: null });
   let previewChecking = $state(true);
   const trayItems = $derived([
-    { value: "recent", label: t("settings.trayClickRecent") },
-    { value: "history", label: t("settings.trayClickHistory") },
+    { value: "recent", label: t("settings.trayClickRecent"), icon: Rows3 },
+    { value: "history", label: t("settings.trayClickHistory"), icon: Columns2 },
   ]);
 
   onMount(() => {
@@ -49,8 +50,8 @@
 </script>
 
 <h1 bind:this={heading} id="settings-section-title" tabindex="-1">{t("settings.general")}</h1>
-<div class="row"><span><strong id="launch-label">{t("settings.launch")}</strong><small id="launch-help">{t("settings.launchHelp")}</small></span><label class="switch"><input type="checkbox" role="switch" aria-labelledby="launch-label" aria-describedby="launch-help" bind:checked={settings.launch_at_login} /><span class="switch-track"></span></label></div>
-{#if platform === "macos"}<div class="row"><span><strong>{t("settings.trayClick")}</strong><small>{t("settings.trayClickHelp")}</small></span><AppSelect value={settings.tray_click_action} items={trayItems} ariaLabel={t("settings.trayClick")} onchange={(value) => settings.tray_click_action = value as TrayClickAction} /></div>{/if}
+<div class="row"><span><strong id="launch-label">{t("settings.launch")}</strong></span><label class="switch"><input type="checkbox" role="switch" aria-labelledby="launch-label" bind:checked={settings.launch_at_login} /><span class="switch-track"></span></label></div>
+{#if platform === "macos"}<div class="row"><span><strong id="tray-click-label">{t("settings.trayClick")}</strong></span><SegmentedControl value={settings.tray_click_action} items={trayItems} ariaLabelledby="tray-click-label" onchange={(value) => settings.tray_click_action = value as TrayClickAction} /></div>{/if}
 <div class="row"><span><strong>{t("settings.quickStart")}</strong><small>{t("settings.quickStartHelp")}</small></span><button onclick={onquickstart}>{t("settings.quickStart")}</button></div>
 <div class="row"><span><strong>{t("settings.demoMode")}</strong><small>{t("settings.demoModeHelp")}</small></span><button onclick={ondemo}>{t("settings.enterDemo")}</button></div>
 {#if platform === "windows"}
