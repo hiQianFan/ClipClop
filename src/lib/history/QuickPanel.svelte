@@ -3,7 +3,7 @@
   import { listen } from "@tauri-apps/api/event";
   import { getClipThumbnail, hidePanel, pasteClip, previewClip, queryHistory, setQuickSelection } from "./api";
   import { fileName } from "./presentation";
-  import type { ClipSummary, HistoryPage } from "./types";
+  import type { ClipSummary, HistoryChangeEvent, HistoryPage } from "./types";
   import { localizedError, localizedPasteOutcome, t } from "$lib/i18n/index.svelte";
   import { quitApp } from "$lib/settings/api";
   import { currentPlatform } from "$lib/settings/shortcuts";
@@ -30,6 +30,8 @@
   let reducedMotion = $state(false);
   let stepEdge: "first" | "last" | null = null;
   let requestVersion = 0;
+  let visible = true;
+  let appliedRevision = 0;
   const items = $derived(page.items);
   const currentPage = $derived(page.page || 1);
   const displayPage = $derived(scrubberPage ?? currentPage);
@@ -46,10 +48,28 @@
     motionQuery?.addEventListener("change", updateReducedMotion);
     window.addEventListener("pointerup", restoreAfterPointer, true);
     void loadPage(1, "first");
-    const unlisten = listen("history_changed", () => void loadPage(1, "first"));
+    const unlisten = listen<HistoryChangeEvent | undefined>("history_changed", (event) => {
+      const payload = event?.payload;
+      if (payload && typeof payload.revision === "number") {
+        if (payload.revision <= appliedRevision) return;
+      }
+      if (!visible) return;
+      if (payload && typeof payload.revision === "number") {
+        appliedRevision = Math.max(appliedRevision, payload.revision);
+      }
+      void loadPage(1, "first");
+    });
     const unlistenShown = listen("quick_panel_shown", () => {
+      visible = true;
       void loadPage(1, "first");
       requestAnimationFrame(() => list?.focus());
+    });
+    const unlistenHidden = listen("panel_hidden", () => {
+      visible = false;
+      ++requestVersion;
+      loading = false;
+      thumbnails = {};
+      page = { items: [], page: 1, page_size: slotCount, total: 0, total_pages: 1 };
     });
     requestAnimationFrame(() => list?.focus());
     return () => {
@@ -57,6 +77,7 @@
       window.removeEventListener("pointerup", restoreAfterPointer, true);
       unlisten.then((fn) => fn());
       unlistenShown.then((fn) => fn());
+      unlistenHidden.then((fn) => fn());
     };
   });
 
@@ -70,13 +91,19 @@
       page = result;
       selectedId = (edge === "last" ? result.items.at(-1) : result.items[0])?.id ?? null;
       pageScrubber?.reset();
-      thumbnails = {};
+      const nextThumbnails: Record<string, string> = {};
       for (const item of result.items) {
         if (item.content_type !== "image") continue;
-        void getClipThumbnail(item.id).then(({ data_url }) => {
-          if (data_url && version === requestVersion) thumbnails = { ...thumbnails, [item.id]: data_url };
-        });
+        if (item.thumbnail_url) {
+          nextThumbnails[item.id] = item.thumbnail_url;
+        } else {
+          void getClipThumbnail(item.id).then((resource) => {
+            const url = resource.url ?? resource.data_url;
+            if (url && version === requestVersion) thumbnails = { ...thumbnails, [item.id]: url };
+          });
+        }
       }
+      thumbnails = nextThumbnails;
       error = "";
     } catch (reason) {
       if (version === requestVersion) {

@@ -29,6 +29,7 @@
     onfilefocus,
     onopenorigin,
     onfileaccess = () => {},
+    onasseterror = () => {},
     oninert,
   }: {
     detail: ClipDetail | null;
@@ -52,6 +53,7 @@
     onfilefocus: () => void;
     onopenorigin: () => void;
     onfileaccess?: () => void;
+    onasseterror?: () => void;
     oninert: () => void;
   } = $props();
   const shortcutPlatform = $derived<ShortcutPlatform>(previousFileShortcut.startsWith("Command") ? "macos" : "windows");
@@ -65,11 +67,11 @@
       {#if detail.content_type === "color"}
         <div class="color-preview"><span style:background={detail.preview}></span><code>{detail.preview}</code></div>
       {:else if detail.content_type === "file"}
-        {#if assetUrl}<img class="asset" src={assetUrl} alt={t("history.fileThumbnail")} />
+        {#if assetUrl}<img class="asset" src={assetUrl} decoding="async" alt={t("history.fileThumbnail")} onerror={() => onasseterror()} />
         {:else if fileAccessDenied}<div class="file-preview-placeholder"><span>{t("history.fileAccessDenied")}</span><button onclick={onfileaccess}>{t("history.grantFullDiskAccess")}</button></div>
         {:else}<pre class="file-path">{selectedFilePath}</pre>{/if}
       {:else if detail.content_type === "image"}
-        {#if assetUrl || thumbnailUrl}<div class="asset-frame"><img class:thumbnail={!assetUrl} class="asset" src={assetUrl ?? thumbnailUrl ?? undefined} decoding="async" alt={t("history.imagePreview")} /></div>
+        {#if assetUrl || thumbnailUrl}<div class="asset-frame"><img class:thumbnail={!assetUrl} class="asset" src={assetUrl ?? thumbnailUrl ?? undefined} decoding="async" alt={t("history.imagePreview")} onerror={() => { if (assetUrl) onasseterror(); }} /></div>
         {:else}<div class="image-placeholder">{t("history.image")} · {typeof detail.metadata.width === "number" ? formatNumber(detail.metadata.width) : "?"}×{typeof detail.metadata.height === "number" ? formatNumber(detail.metadata.height) : "?"}</div>{/if}
       {:else}
         <pre>{detailText(detail, trimWhitespace)}</pre>

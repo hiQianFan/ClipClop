@@ -127,4 +127,60 @@ describe("HistorySession", () => {
     expect(session.selectedId).toBe("last");
   });
 
+  it("bounds cached details to the 2 MiB / 50-item budget and evicts LRU entries", async () => {
+    let fetches = 0;
+    const largeText = "x".repeat(600 * 1024); // ~1.2 MiB UTF-16 estimate
+    const session = new HistorySession(api({
+      getClip: async (id) => {
+        fetches += 1;
+        return { ...detail(id), plain_text: largeText };
+      },
+    }));
+    await session.select("a");
+    expect(fetches).toBe(1);
+    await session.select("b");
+    expect(fetches).toBe(2);
+    await session.select("b"); // hits cache
+    expect(fetches).toBe(2);
+    await session.select("a"); // evicted when b pushed total over 2 MiB
+    expect(fetches).toBe(3);
+  });
+
+  it("does not populate cache from an in-flight getClip after clearCaches", async () => {
+    let resolveClip!: (value: ClipDetail) => void;
+    let calls = 0;
+    const session = new HistorySession(api({
+      getClip: (id) => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise((resolve) => { resolveClip = resolve; });
+        }
+        return Promise.resolve({ ...detail(id), plain_text: "fresh" });
+      },
+    }));
+
+    const pending = session.select("a");
+    session.clearCaches();
+    resolveClip({ ...detail("a"), plain_text: "stale" });
+    await pending;
+
+    await session.select("a");
+    expect(calls).toBe(2);
+    expect(session.detail?.plain_text).toBe("fresh");
+  });
+
+  it("releases active detail on releaseDetail and ignores late arrivals", async () => {
+    let resolveClip!: (value: ClipDetail) => void;
+    const session = new HistorySession(api({
+      getClip: () => new Promise((resolve) => { resolveClip = resolve; }),
+    }));
+    const pending = session.select("a");
+    session.releaseDetail();
+    expect(session.detail).toBeNull();
+    expect(session.detailPending).toBe(false);
+    resolveClip(detail("a"));
+    await pending;
+    expect(session.detail).toBeNull();
+  });
+
 });

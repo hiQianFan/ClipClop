@@ -214,3 +214,16 @@ it("keeps a failed deletion open for retry and blocks duplicate submissions", as
   expect(deleteClip).toHaveBeenCalledTimes(2);
   await waitFor(() => expect(document.activeElement).toBe(list));
 });
+
+it("suppresses history_changed queries while hidden and refreshes when shown", async () => {
+  render(HistoryWorkspace);
+  await waitFor(() => expect(screen.getByRole("option", { selected: true }).textContent).toContain("latest"));
+  host.queryHistory.mockClear();
+
+  host.listeners.get("panel_hidden")?.({ payload: undefined });
+  host.listeners.get("history_changed")?.({ payload: { revision: 2, kind: "capture", ids: ["latest"] } });
+  expect(host.queryHistory).not.toHaveBeenCalled();
+
+  host.listeners.get("main_panel_shown")?.({ payload: { selectedId: null, settings: false, permissionGuide: false } });
+  await waitFor(() => expect(host.queryHistory).toHaveBeenCalledTimes(1));
+});

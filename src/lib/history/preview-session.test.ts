@@ -155,7 +155,7 @@ describe("PreviewSession", () => {
     expect(Object.keys(preview.thumbnailUrls)).toHaveLength(2);
   });
 
-  it("prefetches and reuses adjacent image previews", async () => {
+  it("does not speculatively fetch adjacent images", async () => {
     const getClipAsset = vi.fn(async (id: string) => resource(`asset-${id}`));
     const preview = new PreviewSession(api({ getClipAsset }));
     const items: ClipSummary[] = ["clip-1", "clip-2", "clip-3"].map((id) => ({
@@ -165,9 +165,51 @@ describe("PreviewSession", () => {
     }));
 
     await preview.prefetchAdjacentImages(items, "clip-2");
-    expect(getClipAsset.mock.calls.map(([id]) => id)).toEqual(["clip-1", "clip-3"]);
-    await preview.loadSelection("clip-1", detail("image"), false);
-    expect(preview.assetUrl).toBe("asset-clip-1");
-    expect(getClipAsset).toHaveBeenCalledTimes(2);
+    expect(getClipAsset).not.toHaveBeenCalled();
+  });
+
+  it("uses summary thumbnail_url without invoking getClipThumbnail", async () => {
+    const getClipThumbnail = vi.fn(async () => resource("fallback-thumb"));
+    const preview = new PreviewSession(api({ getClipThumbnail }));
+    const items: ClipSummary[] = [
+      {
+        id: "clip-1",
+        content_type: "image",
+        preview: "clip-1",
+        thumbnail_url: "clipclop-asset://localhost/1/thumbnail/clip-1",
+        source_app: null,
+        created_at: "2026-08-06T00:00:00Z",
+        last_used_at: "2026-08-06T00:00:00Z",
+        byte_size: 4,
+        metadata: {},
+      },
+      {
+        id: "clip-2",
+        content_type: "image",
+        preview: "clip-2",
+        source_app: null,
+        created_at: "2026-08-06T00:00:00Z",
+        last_used_at: "2026-08-06T00:00:00Z",
+        byte_size: 4,
+        metadata: {},
+      },
+    ];
+
+    await preview.loadPageThumbnails(items);
+    expect(getClipThumbnail).toHaveBeenCalledTimes(1);
+    expect(getClipThumbnail).toHaveBeenCalledWith("clip-2");
+    expect(preview.thumbnailUrls["clip-1"]).toBe("clipclop-asset://localhost/1/thumbnail/clip-1");
+    expect(preview.thumbnailUrls["clip-2"]).toBe("fallback-thumb");
+  });
+
+  it("clears the active asset url when an asset element errors", async () => {
+    vi.useFakeTimers();
+    const preview = new PreviewSession(api());
+    const pending = preview.loadSelection("clip-1", detail("image"), false);
+    await vi.runAllTimersAsync();
+    await pending;
+    expect(preview.assetUrl).toBe("image");
+    preview.clearAssetUrl();
+    expect(preview.assetUrl).toBeNull();
   });
 });

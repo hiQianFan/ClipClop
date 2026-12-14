@@ -141,4 +141,18 @@ describe("ClipPreview file tabs", () => {
     expect(onopenorigin).toHaveBeenCalledTimes(1);
     expect(container.querySelector(".app-device")).toBeTruthy();
   });
+
+  it("invokes onasseterror when a file preview image fails to load", async () => {
+    const onasseterror = vi.fn();
+    const { container } = render(ClipPreview, { props: {
+      detail, selectedId: detail.id, page, noMatches: false, pending: false,
+      assetUrl: "clipclop-asset://localhost/1/file/files/0", thumbnailUrl: null, fileAccessDenied: false, sourceIconUrl: null,
+      fileThumbnailUrls: [null, null], fileByteSizes: [null, null], fileIndex: 0, trimWhitespace: false,
+      previousFileShortcut: "Command+ArrowLeft", nextFileShortcut: "Command+ArrowRight", onfile() {},
+      onfilekeydown() {}, onfilefocus() {}, onopenorigin() {}, onasseterror, oninert() {},
+    } });
+    const img = container.querySelector("img.asset")!;
+    await fireEvent.error(img);
+    expect(onasseterror).toHaveBeenCalledOnce();
+  });
 });

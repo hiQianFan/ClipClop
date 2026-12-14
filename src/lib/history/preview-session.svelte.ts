@@ -4,9 +4,16 @@ import {
   getClipThumbnail,
   getSourceAppIcon,
 } from "./api";
+import { BoundedCache, estimateBytes } from "./bounded-cache";
 import type { ClipDetail, ClipSummary } from "./types";
 
-export type PreviewResource = { data_url: string | null; byte_size: number | null; access_denied: boolean; is_directory?: boolean };
+export type PreviewResource = {
+  url?: string | null;
+  data_url: string | null;
+  byte_size: number | null;
+  access_denied: boolean;
+  is_directory?: boolean;
+};
 
 export type PreviewApi = {
   getClipAsset(id: string): Promise<PreviewResource>;
@@ -34,9 +41,17 @@ export class PreviewSession {
   fileDirectories = $state<boolean[]>([]);
 
   #api: PreviewApi;
-  #assets = new Map<string, PreviewResource>();
-  #thumbnails = new Map<string, string>();
-  #sourceIcons = new Map<string, string | null>();
+  #assets = new BoundedCache<PreviewResource>(
+    32,
+    256 * 1024,
+    (resource) => estimateBytes(resourceUrl(resource)) + 128,
+  );
+  #thumbnails = new BoundedCache<string>(100, 256 * 1024, (value) => estimateBytes(value));
+  #sourceIcons = new BoundedCache<string | null>(
+    64,
+    128 * 1024,
+    (value) => estimateBytes(value) + 32,
+  );
   #selectionVersion = 0;
   #fileVersion = 0;
   #pageVersion = 0;
@@ -84,16 +99,26 @@ export class PreviewSession {
     await this.#loadAsset(id, index, this.#selectionVersion, fileVersion);
   }
 
+  clearAssetUrl() {
+    this.assetUrl = null;
+  }
+
   async loadPageThumbnails(items: ClipSummary[]) {
     const version = this.#pageVersion;
+    for (const item of items) {
+      if (item.content_type === "image" && item.thumbnail_url && !this.#thumbnails.has(item.id)) {
+        this.#thumbnails.set(item.id, item.thumbnail_url);
+      }
+    }
     this.#applyCachedThumbnails(items);
     await Promise.all(items.map(async (item) => {
       if (version !== this.#pageVersion) return;
-      if (item.content_type !== "image" || this.#thumbnails.has(item.id)) return;
+      if (item.content_type !== "image" || item.thumbnail_url || this.#thumbnails.has(item.id)) return;
       try {
         const thumbnail = await this.#api.getClipThumbnail(item.id);
         if (version !== this.#pageVersion) return;
-        if (thumbnail.data_url) cacheSet(this.#thumbnails, item.id, thumbnail.data_url);
+        const url = resourceUrl(thumbnail);
+        if (url) this.#thumbnails.set(item.id, url);
       } catch {
         // A neutral media icon is the intentional fallback.
       }
@@ -101,19 +126,8 @@ export class PreviewSession {
     }));
   }
 
-  async prefetchAdjacentImages(items: ClipSummary[], selectedId: string) {
-    const index = items.findIndex((item) => item.id === selectedId);
-    if (index < 0) return;
-    await Promise.all([items[index - 1], items[index + 1]].map(async (item) => {
-      if (!item || item.content_type !== "image") return;
-      const key = `${item.id}:image`;
-      if (this.#assets.has(key)) return;
-      try {
-        cacheSet(this.#assets, key, await this.#api.getClipAsset(item.id));
-      } catch {
-        // Prefetch is optional; selection loading remains the fallback.
-      }
-    }));
+  async prefetchAdjacentImages(_items: ClipSummary[], _selectedId: string) {
+    return;
   }
 
   evict(id: string) {
@@ -141,11 +155,12 @@ export class PreviewSession {
     try {
       const icon = await this.#api.getSourceAppIcon(id);
       if (version !== this.#selectionVersion) return;
-      cacheSet(this.#sourceIcons, source.id, icon.data_url);
-      this.sourceIconUrl = icon.data_url;
+      const url = resourceUrl(icon);
+      this.#sourceIcons.set(source.id, url);
+      this.sourceIconUrl = url;
     } catch {
       if (version !== this.#selectionVersion) return;
-      cacheSet(this.#sourceIcons, source.id, null);
+      this.#sourceIcons.set(source.id, null);
     }
   }
 
@@ -168,7 +183,7 @@ export class PreviewSession {
             ? await this.#api.getClipAsset(id)
             : await this.#api.getClipFileAsset(id, index);
           if (!this.#isCurrent(selectionVersion, fileVersion)) return resolve();
-          cacheSet(this.#assets, key, asset);
+          this.#assets.set(key, asset);
           this.#applyAsset(index, asset, selectionVersion, fileVersion);
           resolve();
         } catch (reason) {
@@ -187,14 +202,15 @@ export class PreviewSession {
     fileVersion: number,
   ) {
     if (!this.#isCurrent(selectionVersion, fileVersion)) return;
-    this.assetUrl = asset.data_url;
+    const nextUrl = resourceUrl(asset);
+    this.assetUrl = nextUrl;
     this.fileAccessDenied = index !== null && asset.access_denied;
     if (index === null) return;
-    this.fileThumbnailUrls[index] = asset.data_url;
-    if (index === 0 && asset.data_url) {
+    this.fileThumbnailUrls[index] = nextUrl;
+    if (index === 0 && nextUrl) {
       const id = this.#selectedFileId;
-      cacheSet(this.#thumbnails, id, asset.data_url);
-      this.thumbnailUrls = { ...this.thumbnailUrls, [id]: asset.data_url };
+      this.#thumbnails.set(id, nextUrl);
+      this.thumbnailUrls = { ...this.thumbnailUrls, [id]: nextUrl };
     }
     if (asset.byte_size !== null) this.fileByteSizes[index] = asset.byte_size;
     this.fileDirectories[index] = asset.is_directory ?? false;
@@ -219,10 +235,6 @@ export class PreviewSession {
   }
 }
 
-function cacheSet<K, V>(cache: Map<K, V>, key: K, value: V) {
-  if (!cache.has(key) && cache.size >= 100) {
-    const oldest = cache.keys().next().value;
-    if (oldest !== undefined) cache.delete(oldest);
-  }
-  cache.set(key, value);
+function resourceUrl(resource: PreviewResource): string | null {
+  return resource.url ?? resource.data_url ?? null;
 }

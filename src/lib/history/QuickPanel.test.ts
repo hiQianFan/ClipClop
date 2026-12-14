@@ -206,4 +206,21 @@ describe("QuickPanel pagination", () => {
     await fireEvent.click(await screen.findByRole("button", { name: "Handle permission" }));
     expect(onpermissionguide).toHaveBeenCalledOnce();
   });
+
+  it("ignores history_changed while hidden and releases page items on panel_hidden", async () => {
+    host.queryHistory.mockResolvedValueOnce(page(1, 2, 2));
+    show();
+    await screen.findByText("item 1");
+    host.queryHistory.mockClear();
+
+    host.listeners.get("panel_hidden")?.();
+    await waitFor(() => expect(screen.queryByText("item 1")).toBeNull());
+    host.listeners.get("history_changed")?.();
+    expect(host.queryHistory).not.toHaveBeenCalled();
+
+    host.queryHistory.mockResolvedValueOnce(page(1, 1, 1));
+    host.listeners.get("quick_panel_shown")?.();
+    await screen.findByText("item 1");
+    expect(host.queryHistory).toHaveBeenCalledTimes(1);
+  });
 });

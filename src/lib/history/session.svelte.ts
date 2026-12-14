@@ -1,4 +1,5 @@
 import { deleteClip, getClip, queryHistory } from "./api";
+import { BoundedCache, estimateBytes } from "./bounded-cache";
 import type { ClipDetail, HistoryFilters, HistoryPage } from "./types";
 
 export type HistorySessionApi = {
@@ -27,9 +28,11 @@ export class HistorySession {
   detailPending = $state(false);
 
   #api: HistorySessionApi;
-  #details = new Map<string, ClipDetail>();
+  #details = new BoundedCache<ClipDetail>(50, 2 * 1024 * 1024, (detail) =>
+    estimateBytes(detail.preview) + estimateBytes(detail.plain_text) + 512);
   #refreshVersion = 0;
   #detailVersion = 0;
+  #cacheVersion = 0;
 
   constructor(api: HistorySessionApi = defaultApi) {
     this.#api = api;
@@ -74,13 +77,16 @@ export class HistorySession {
 
   async select(id: string | null) {
     const version = ++this.#detailVersion;
+    const cacheVersion = this.#cacheVersion;
     this.selectedId = id;
     this.detail = null;
     this.detailPending = id !== null;
     if (!id) return;
     try {
       const detail = this.#details.get(id) ?? await this.#api.getClip(id);
-      this.#details.set(id, detail);
+      if (cacheVersion === this.#cacheVersion) {
+        this.#details.set(id, detail);
+      }
       if (version === this.#detailVersion) {
         this.detail = detail;
         this.errorReason = null;
@@ -107,7 +113,14 @@ export class HistorySession {
     await this.refresh(targetPage);
   }
 
+  releaseDetail() {
+    ++this.#detailVersion;
+    this.detail = null;
+    this.detailPending = false;
+  }
+
   clearCaches() {
+    ++this.#cacheVersion;
     this.#details.clear();
   }
 

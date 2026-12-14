@@ -67,7 +67,13 @@ export function getSourceAppIcon(id: string): Promise<PreviewResource> {
   return invoke("get_source_app_icon", { id });
 }
 
-export type PreviewResource = { data_url: string | null; byte_size: number | null; access_denied: boolean; is_directory: boolean };
+export type PreviewResource = {
+  url?: string | null;
+  data_url: string | null;
+  byte_size: number | null;
+  access_denied: boolean;
+  is_directory: boolean;
+};
 
 export function hidePanel(): Promise<void> {
   return invoke("hide_panel");

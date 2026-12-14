@@ -2,7 +2,7 @@
   import { onMount, tick } from "svelte";
   import { listen } from "@tauri-apps/api/event";
   import { canPreviewClip, getClipPage, setClipFavorite, copyClip, enterDemoMode, exitDemoMode, getHistoryFacets, getPreviewCapability, getRuntimeMode, hidePanel, openClipLink, pasteClip, previewClip, type PreviewCapability, type RuntimeMode } from "$lib/history/api";
-  import type { ContentType, HistorySourceOption } from "$lib/history/types";
+  import type { ContentType, HistoryChangeEvent, HistorySourceOption } from "$lib/history/types";
   import { filePaths } from "$lib/history/presentation";
   import { HistorySession } from "$lib/history/session.svelte";
   import { PreviewSession } from "$lib/history/preview-session.svelte";
@@ -56,6 +56,12 @@
   let typeCounts = $state<Partial<Record<ContentType, number>>>({});
   let activeSourceQuery = "";
   let facetsVersion = 0;
+  const HIDDEN_CACHE_CLEAR_MS = 15_000;
+  let panelVisible = true;
+  let appliedRevision = 0;
+  let pendingRevision = 0;
+  let hasDeferredRefresh = false;
+  let hiddenClearTimer: number | undefined;
   const deleteShortcut = isMac ? "Command+Backspace" : "Ctrl+Delete";
   const settingsShortcut = isMac ? "Command+," : "Ctrl+,";
   const quitShortcut = isMac ? "Command+Q" : "Ctrl+Q";
@@ -76,13 +82,19 @@
     updateReducedMotion();
     motionQuery.addEventListener("change", updateReducedMotion);
     void initializeView();
-    const unlistenClips = listen("history_changed", () => { void refresh(session.page.page); void syncFacets(); });
+    const unlistenClips = listen<HistoryChangeEvent | undefined>("history_changed", (event) => {
+      handleHistoryChanged(event?.payload);
+    });
     const unlistenPanel = listen<MainPanelRequest>("main_panel_shown", ({ payload }) => void onPanelShown(payload));
+    const unlistenHidden = listen("panel_hidden", () => onPanelHidden());
     return () => {
+      if (searchTimer !== undefined) window.clearTimeout(searchTimer);
       if (sourceSearchTimer !== undefined) window.clearTimeout(sourceSearchTimer);
+      if (hiddenClearTimer !== undefined) window.clearTimeout(hiddenClearTimer);
       motionQuery.removeEventListener("change", updateReducedMotion);
       unlistenClips.then((fn) => fn());
       unlistenPanel.then((fn) => fn());
+      unlistenHidden.then((fn) => fn());
     };
   });
 
@@ -176,6 +188,8 @@
     preview.resetPage();
     const applied = await session.refresh(targetPage, selectLatest);
     if (!applied) return false;
+    appliedRevision = Math.max(appliedRevision, pendingRevision);
+    hasDeferredRefresh = false;
     if (session.selectedId !== previousSelection) resetPreviewState();
     if (session.errorReason) {
       error = localizedError(session.errorReason);
@@ -225,7 +239,6 @@
     try {
       await preview.loadSelection(id, next, readOriginalFile);
       if (session.detail !== next || session.selectedId !== id) return;
-      if (next.content_type === "image") void preview.prefetchAdjacentImages(session.page.items, id);
     } catch (reason) {
       if (session.detail === next && session.selectedId === id) error = localizedError(reason);
     }
@@ -484,8 +497,52 @@
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
     view = "history";
     mode = "browse";
+    if (pendingRevision > appliedRevision || hasDeferredRefresh || (session.selectedId && !session.detail)) {
+      await refresh(session.page.page);
+      void syncFacets();
+    }
     await tick();
     listbox?.focus();
+  }
+
+  function handleHistoryChanged(payload?: HistoryChangeEvent) {
+    if (payload?.kind === "clear" || payload?.kind === "runtime") {
+      clearContentCaches();
+    } else if (payload?.ids?.length) {
+      for (const id of payload.ids) evictClip(id);
+    }
+
+    if (payload && typeof payload.revision === "number") {
+      if (payload.revision <= appliedRevision) return;
+      pendingRevision = Math.max(pendingRevision, payload.revision);
+    } else if (!panelVisible) {
+      hasDeferredRefresh = true;
+    }
+
+    if (!panelVisible) return;
+    appliedRevision = Math.max(appliedRevision, pendingRevision);
+    hasDeferredRefresh = false;
+    void refresh(session.page.page);
+    void syncFacets();
+  }
+
+  function onPanelHidden() {
+    panelVisible = false;
+    resetPreviewState();
+    preview.resetPage();
+    session.releaseDetail();
+    if (hiddenClearTimer !== undefined) window.clearTimeout(hiddenClearTimer);
+    hiddenClearTimer = window.setTimeout(() => {
+      hiddenClearTimer = undefined;
+      clearContentCaches();
+    }, HIDDEN_CACHE_CLEAR_MS);
+  }
+
+  function cancelHiddenClearTimer() {
+    if (hiddenClearTimer !== undefined) {
+      window.clearTimeout(hiddenClearTimer);
+      hiddenClearTimer = undefined;
+    }
   }
 
   function listHasFocus() {
@@ -502,6 +559,8 @@
   // the history_changed listener and is current when the user exits. Within history,
   // Browse position and search conditions are independent saved-session choices.
   async function onPanelShown(request: MainPanelRequest) {
+    panelVisible = true;
+    cancelHiddenClearTimer();
     void refreshPreviewCapability();
     try {
       const currentMode = await getRuntimeMode();
@@ -830,6 +889,7 @@
     onfilefocus={() => mode = "file-tablist"}
     onopenorigin={() => void openSelectedLink(true)}
     onfileaccess={() => void openFilePreviewSettings()}
+    onasseterror={() => preview.clearAssetUrl()}
     oninert={() => enterBrowse()}
   />
 

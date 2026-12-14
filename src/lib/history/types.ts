@@ -33,11 +33,18 @@ export type ClipSummary = {
   id: string;
   content_type: ContentType;
   preview: string;
+  thumbnail_url?: string | null;
   source_app: SourceApp | null;
   created_at: string;
   last_used_at: string;
   byte_size: number;
   metadata: ClipMetadata;
+};
+
+export type HistoryChangeEvent = {
+  revision: number;
+  kind: "capture" | "retention" | "delete" | "clear" | "favorite" | "mark_used" | "runtime";
+  ids: string[];
 };
 
 export type FlavorInfo = { format: string; byte_size: number };
