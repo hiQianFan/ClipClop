@@ -1,49 +1,66 @@
-use tauri::AppHandle;
+use tauri::{AppHandle, Emitter};
 
 use crate::{
-    clipboard::SystemClipboard, error::AppResult, history::HistoryService,
+    assets::AssetService,
+    clipboard::SystemClipboard,
+    error::AppResult,
+    history::{HistoryChange, HistoryService},
     preview::ExternalPreviewService,
 };
 
 pub fn apply_retention(
     app: &AppHandle,
     history: &HistoryService,
+    assets: &AssetService,
     preview: &ExternalPreviewService,
     retention_days: Option<u32>,
     history_limit: Option<u32>,
-) -> AppResult<u64> {
+) -> AppResult<Option<HistoryChange>> {
     let _history_guard = history.lock_lifecycle()?;
     let ids = history.cleanup_candidates(retention_days, history_limit)?;
     if ids.is_empty() {
-        return Ok(0);
+        return Ok(None);
     }
     let _guard = preview.lock_lifecycle()?;
     for id in &ids {
         preview.delete_cached(app, id)?;
     }
-    history.delete_ids(&ids)
+    history.delete_ids(&ids)?;
+    for id in &ids {
+        assets.evict_clip(id);
+    }
+    Ok(Some(history.publish("retention", ids)))
 }
 
 pub fn delete_clip(
     app: &AppHandle,
     history: &HistoryService,
+    assets: &AssetService,
     preview: &ExternalPreviewService,
     id: &str,
-) -> AppResult<()> {
+) -> AppResult<HistoryChange> {
     let _guard = preview.lock_lifecycle()?;
-    cleanup_then_persist(|| preview.delete_cached(app, id), || history.delete(id))
+    cleanup_then_persist(|| preview.delete_cached(app, id), || history.delete(id))?;
+    assets.evict_clip(id);
+    Ok(history.publish("delete", [id.to_owned()]))
 }
 
 pub fn clear_history(
     app: &AppHandle,
     history: &HistoryService,
+    assets: &AssetService,
     preview: &ExternalPreviewService,
-) -> AppResult<u64> {
+) -> AppResult<(u64, Option<HistoryChange>)> {
     let _guard = preview.lock_lifecycle()?;
-    cleanup_then_persist(|| preview.clear_cached(app), || history.clear())
+    let ids = history.clear_candidate_ids()?;
+    let removed = cleanup_then_persist(|| preview.clear_cached(app), || history.clear())?;
+    assets.clear_all_caches();
+    let change = (removed > 0).then(|| history.publish("clear", ids));
+    Ok((removed, change))
 }
 
 pub fn copy_clip(
+    app: &AppHandle,
     history: &HistoryService,
     settings: &crate::settings::SettingsService,
     id: &str,
@@ -56,7 +73,15 @@ pub fn copy_clip(
         settings.trim_whitespace,
     )?;
     match history.mark_used(id, settings.move_used_to_top) {
-        Ok(updated) => Ok(updated && settings.move_used_to_top),
+        Ok(updated) => {
+            if updated {
+                let _ = app.emit(
+                    "history_changed",
+                    history.publish("mark_used", [id.to_owned()]),
+                );
+            }
+            Ok(updated && settings.move_used_to_top)
+        }
         Err(error) => {
             log::warn!("clipboard copy succeeded but history usage update failed: {error}");
             Ok(false)

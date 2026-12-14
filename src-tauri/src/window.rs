@@ -8,9 +8,9 @@ mod windows;
 use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
-        Mutex,
+        Arc, Condvar, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::Serialize;
@@ -31,6 +31,163 @@ const PANEL_CONTENT_HEIGHT: f64 = 600.0;
 const QUICK_WINDOW_WIDTH: f64 = 360.0;
 const QUICK_WINDOW_HEIGHT: f64 = 604.0;
 const BLUR_HIDE_DELAY: Duration = Duration::from_millis(180);
+const IDLE_RECLAIM_DELAY: Duration = Duration::from_secs(20);
+
+type IdleAction = Arc<dyn Fn() + Send + Sync>;
+
+struct IdleReclaimInner {
+    generation: u64,
+    deadline: Option<Instant>,
+    action: Option<IdleAction>,
+    worker_started: bool,
+    shutdown: bool,
+}
+
+pub struct IdleReclaimState {
+    shared: Arc<(Mutex<IdleReclaimInner>, Condvar)>,
+}
+
+impl Default for IdleReclaimState {
+    fn default() -> Self {
+        Self {
+            shared: Arc::new((
+                Mutex::new(IdleReclaimInner {
+                    generation: 0,
+                    deadline: None,
+                    action: None,
+                    worker_started: false,
+                    shutdown: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+}
+
+impl Drop for IdleReclaimState {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.shared.0.lock() {
+            inner.shutdown = true;
+            inner.deadline = None;
+            inner.action = None;
+            self.shared.1.notify_all();
+        }
+    }
+}
+
+impl IdleReclaimState {
+    pub fn cancel(&self) {
+        if let Ok(mut inner) = self.shared.0.lock() {
+            inner.generation = inner.generation.wrapping_add(1);
+            inner.deadline = None;
+            inner.action = None;
+            self.shared.1.notify_all();
+        }
+    }
+
+    pub fn schedule(&self, delay: Duration, action: impl Fn() + Send + Sync + 'static) {
+        let Ok(mut inner) = self.shared.0.lock() else {
+            return;
+        };
+        if inner.shutdown {
+            return;
+        }
+        inner.generation = inner.generation.wrapping_add(1);
+        inner.deadline = Some(Instant::now() + delay);
+        inner.action = Some(Arc::new(action));
+        if !inner.worker_started {
+            inner.worker_started = true;
+            let shared = self.shared.clone();
+            if std::thread::Builder::new()
+                .name("clipclop-idle-reclaim".into())
+                .spawn(move || run_idle_reclaim_loop(shared))
+                .is_err()
+            {
+                inner.worker_started = false;
+            }
+        }
+        self.shared.1.notify_all();
+    }
+}
+
+fn run_idle_reclaim_loop(shared: Arc<(Mutex<IdleReclaimInner>, Condvar)>) {
+    let (lock, wake) = (&shared.0, &shared.1);
+    let mut guard = match lock.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    loop {
+        if guard.shutdown {
+            return;
+        }
+        let Some(deadline) = guard.deadline else {
+            guard = match wake.wait(guard) {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            continue;
+        };
+        let now = Instant::now();
+        if now < deadline {
+            let (next, _) = match wake.wait_timeout(guard, deadline - now) {
+                Ok(result) => result,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard = next;
+            continue;
+        }
+        let generation = guard.generation;
+        let action = guard.action.take();
+        guard.deadline = None;
+        drop(guard);
+        if let Some(action) = action {
+            action();
+        }
+        guard = match lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard.generation != generation {
+            continue;
+        }
+    }
+}
+
+fn schedule_idle_reclaim(app: &tauri::AppHandle) {
+    let lifecycle = app.state::<PanelLifecycleState>();
+    if lifecycle.is_shown(MAIN_LABEL) || lifecycle.is_shown(QUICK_LABEL) {
+        return;
+    }
+    let handle = app.clone();
+    app.state::<IdleReclaimState>()
+        .schedule(IDLE_RECLAIM_DELAY, move || {
+            let lifecycle = handle.state::<PanelLifecycleState>();
+            if lifecycle.is_shown(MAIN_LABEL) || lifecycle.is_shown(QUICK_LABEL) {
+                return;
+            }
+            if let Err(error) = handle.state::<AppState>().history.with_current(|env| {
+                env.assets.clear_memory_caches();
+                env.history.reclaim_memory()
+            }) {
+                log::warn!("idle memory reclaim failed: {error}");
+            }
+            release_heap_memory();
+            log::debug!("idle memory reclaim completed");
+        });
+}
+
+#[cfg(target_os = "macos")]
+fn release_heap_memory() {
+    extern "C" {
+        fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+    }
+    unsafe {
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn release_heap_memory() {}
 
 #[derive(Default)]
 pub struct PreviewState {
@@ -179,6 +336,7 @@ fn show(app: &tauri::AppHandle, label: &'static str, _anchor: Option<PhysicalPos
         }
         return;
     }
+    app.state::<IdleReclaimState>().cancel();
     app.state::<AppState>().paste.begin_panel_session();
     let lifecycle = app.state::<PanelLifecycleState>();
     if !lifecycle.is_shown(MAIN_LABEL) && !lifecycle.is_shown(QUICK_LABEL) {
@@ -351,6 +509,8 @@ pub(crate) fn hide_panel(
             macos::hide_native_panel(app, &label)?;
             app.state::<PanelLifecycleState>().mark_hidden(&label);
             app.state::<PreviewState>().set_active(false);
+            let _ = app.emit_to(&label, "panel_hidden", ());
+            schedule_idle_reclaim(app);
             log::info!("{label} panel hidden ({reason:?})");
             Ok(())
         })?
@@ -364,6 +524,8 @@ pub(crate) fn hide_panel(
         window.hide()?;
         app.state::<PanelLifecycleState>().mark_hidden(label);
         app.state::<PreviewState>().set_active(false);
+        let _ = app.emit_to(label, "panel_hidden", ());
+        schedule_idle_reclaim(app);
         log::info!("{label} panel hidden ({reason:?})");
         Ok(())
     }
@@ -512,5 +674,32 @@ mod tests {
             &PhysicalSize::new(1920, 1080),
             PhysicalPosition::new(1800.0, 1060.0),
         ));
+    }
+
+    #[test]
+    fn idle_reclaim_fires_once_and_can_be_cancelled() {
+        use super::IdleReclaimState;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use std::time::Duration;
+
+        let reclaim = IdleReclaimState::default();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_for_cancel = hits.clone();
+        reclaim.schedule(Duration::from_millis(60), move || {
+            hits_for_cancel.fetch_add(1, Ordering::SeqCst);
+        });
+        reclaim.cancel();
+        std::thread::sleep(Duration::from_millis(90));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let hits_for_fire = hits.clone();
+        reclaim.schedule(Duration::from_millis(20), move || {
+            hits_for_fire.fetch_add(1, Ordering::SeqCst);
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }

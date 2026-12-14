@@ -26,15 +26,20 @@ struct DemoItem {
 pub fn create_environment(
     app: &AppHandle,
     language: LanguagePreference,
+    revision: std::sync::Arc<std::sync::atomic::AtomicU64>,
 ) -> AppResult<HistoryEnvironment> {
     let directory = session_directory(app)?;
     std::fs::create_dir_all(&directory).map_err(platform_error)?;
     let file_path = directory.join("ClipClop.dmg");
     std::fs::write(&file_path, DEMO_FILE).map_err(platform_error)?;
 
-    let environment =
-        HistoryEnvironment::new(Arc::new(Database::in_memory()?), PREVIEW_CACHE_NAMESPACE)
-            .with_demo_directory(directory.clone());
+    let environment = HistoryEnvironment::with_options(
+        Arc::new(Database::in_memory()?),
+        PREVIEW_CACHE_NAMESPACE,
+        None,
+        revision,
+    )
+    .with_demo_directory(directory.clone());
     let chinese = match language {
         LanguagePreference::ChineseSimplified => true,
         LanguagePreference::English => false,
@@ -56,6 +61,7 @@ pub fn create_environment(
 }
 
 pub fn cleanup_environment(app: &AppHandle, environment: &HistoryEnvironment) -> AppResult<()> {
+    environment.assets.clear_all_caches();
     environment.external_preview.clear_cached(app)?;
     if let Some(directory) = &environment.demo_directory {
         remove_directory(directory)?;

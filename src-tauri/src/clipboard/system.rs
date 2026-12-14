@@ -90,6 +90,13 @@ struct CaptureHandler {
 
 impl ClipboardHandler for CaptureHandler {
     fn on_clipboard_change(&mut self) {
+        #[cfg(target_os = "macos")]
+        tauri_nspanel::objc2::rc::autoreleasepool(|_| {
+            if let Err(error) = self.capture() {
+                log::warn!("clipboard capture failed: {error}");
+            }
+        });
+        #[cfg(not(target_os = "macos"))]
         if let Err(error) = self.capture() {
             log::warn!("clipboard capture failed: {error}");
         }
@@ -103,7 +110,7 @@ impl CaptureHandler {
         }
         // Freeze attribution before reading or encoding large clipboard payloads.
         let captured_source = source_app(&self.clipboard);
-        let Some(mut clip) = read_clip(&self.clipboard)? else {
+        let Some(mut clip) = read_clip(&SystemReader(&self.clipboard))? else {
             return Ok(());
         };
         clip.source_app = captured_source;
@@ -147,19 +154,62 @@ pub fn start_watcher(
     Ok(())
 }
 
-fn read_clip(context: &ClipboardContext) -> AppResult<Option<NewClip>> {
+trait CaptureReader {
+    fn available_formats(&self) -> clipboard_rs::Result<Vec<String>>;
+    fn get_buffer(&self, format: &str) -> clipboard_rs::Result<Vec<u8>>;
+    fn get_files(&self) -> clipboard_rs::Result<Vec<String>>;
+    fn get_image(&self) -> clipboard_rs::Result<clipboard_rs::RustImageData>;
+    fn get_text(&self) -> clipboard_rs::Result<String>;
+    fn get_html(&self) -> clipboard_rs::Result<String>;
+    fn get_rich_text(&self) -> clipboard_rs::Result<String>;
+}
+
+struct SystemReader<'a>(&'a ClipboardContext);
+
+impl CaptureReader for SystemReader<'_> {
+    fn available_formats(&self) -> clipboard_rs::Result<Vec<String>> {
+        self.0.available_formats()
+    }
+
+    fn get_buffer(&self, format: &str) -> clipboard_rs::Result<Vec<u8>> {
+        self.0.get_buffer(format)
+    }
+
+    fn get_files(&self) -> clipboard_rs::Result<Vec<String>> {
+        self.0.get_files()
+    }
+
+    fn get_image(&self) -> clipboard_rs::Result<clipboard_rs::RustImageData> {
+        self.0.get_image()
+    }
+
+    fn get_text(&self) -> clipboard_rs::Result<String> {
+        self.0.get_text()
+    }
+
+    fn get_html(&self) -> clipboard_rs::Result<String> {
+        self.0.get_html()
+    }
+
+    fn get_rich_text(&self) -> clipboard_rs::Result<String> {
+        self.0.get_rich_text()
+    }
+}
+
+fn read_clip(context: &impl CaptureReader) -> AppResult<Option<NewClip>> {
     let mut flavors = Vec::new();
+    let formats = context.available_formats().ok();
     // Only explicit file URLs take priority on macOS; do not resolve Photos promises.
     let read_files = !cfg!(target_os = "macos")
-        || context
-            .available_formats()
-            .is_ok_and(|formats| formats.iter().any(|f| f == "public.file-url"));
+        || formats
+            .as_ref()
+            .is_some_and(|items| items.iter().any(|f| f == "public.file-url"));
     let files = read_files
         .then(|| context.get_files().ok())
         .flatten()
         .filter(|files| !files.is_empty());
     let image = if files.is_none() {
-        clipboard_image_checked(context)?
+        read_clipboard_image(context, formats.as_deref())?
     } else {
         None
     };
@@ -191,12 +241,10 @@ fn read_clip(context: &ClipboardContext) -> AppResult<Option<NewClip>> {
             payload: value.as_bytes().to_vec(),
         });
     }
-    let image_dimensions = if let Some(image) = image {
-        let size = image.get_size();
-        let png = image.to_png().map_err(clipboard_error)?;
+    let image_dimensions = if let Some((png_bytes, size)) = image {
         flavors.push(Flavor {
             format: "image/png".into(),
-            payload: png.get_bytes().to_vec(),
+            payload: png_bytes,
         });
         Some(size)
     } else {
@@ -269,16 +317,61 @@ fn read_clip(context: &ClipboardContext) -> AppResult<Option<NewClip>> {
     }))
 }
 
-fn clipboard_image_checked(
-    context: &ClipboardContext,
-) -> AppResult<Option<clipboard_rs::RustImageData>> {
-    // ponytail: clipboard-rs has no metadata-only size probe. Checking common raw
-    // formats avoids decoding known oversized images; native per-platform probes
-    // are only warranted if an unsupported producer causes measured memory issues.
+const MAX_SAFE_IMAGE_DIMENSION: u32 = 16_384;
+const MAX_SAFE_IMAGE_PIXELS: u64 = 64_000_000;
+
+fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 33
+        || &bytes[..8] != b"\x89PNG\r\n\x1a\n"
+        || bytes[8..12] != 13u32.to_be_bytes()
+        || &bytes[12..16] != b"IHDR"
+    {
+        return None;
+    }
+    let width = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    (width > 0
+        && height > 0
+        && width <= MAX_SAFE_IMAGE_DIMENSION
+        && height <= MAX_SAFE_IMAGE_DIMENSION
+        && u64::from(width) * u64::from(height) <= MAX_SAFE_IMAGE_PIXELS)
+        .then_some((width, height))
+}
+
+fn format_present(formats: Option<&[String]>, candidate: &str) -> bool {
+    formats.is_none_or(|items| items.iter().any(|item| item == candidate))
+}
+
+type PngClipboardRead = (Vec<u8>, (u32, u32));
+
+fn read_clipboard_image(
+    context: &impl CaptureReader,
+    formats: Option<&[String]>,
+) -> AppResult<Option<PngClipboardRead>> {
+    for format in ["public.png", "PNG", "image/png"] {
+        if !format_present(formats, format) {
+            continue;
+        }
+        let Ok(payload) = context.get_buffer(format) else {
+            continue;
+        };
+        if payload.len() > MAX_CAPTURE_BYTES {
+            return Err(AppError::Validation(format!(
+                "clipboard image exceeds {} MiB",
+                MAX_CAPTURE_BYTES / 1024 / 1024
+            )));
+        }
+        if let Some(size) = png_dimensions(&payload) {
+            return Ok(Some((payload, size)));
+        }
+        if let Ok(image) = clipboard_rs::RustImageData::from_bytes(&payload) {
+            let size = image.get_size();
+            let png = image.to_png().map_err(clipboard_error)?;
+            return Ok(Some((png.get_bytes().to_vec(), size)));
+        }
+    }
+
     for format in [
-        "public.png",
-        "PNG",
-        "image/png",
         "public.tiff",
         "TIFF",
         "image/tiff",
@@ -286,36 +379,31 @@ fn clipboard_image_checked(
         "CF_DIBV5",
         "image/bmp",
     ] {
-        if context
-            .get_buffer(format)
-            .is_ok_and(|payload| payload.len() > MAX_CAPTURE_BYTES)
-        {
+        if !format_present(formats, format) {
+            continue;
+        }
+        let Ok(payload) = context.get_buffer(format) else {
+            continue;
+        };
+        if payload.len() > MAX_CAPTURE_BYTES {
             return Err(AppError::Validation(format!(
                 "clipboard image exceeds {} MiB",
                 MAX_CAPTURE_BYTES / 1024 / 1024
             )));
         }
+        if let Ok(image) = clipboard_rs::RustImageData::from_bytes(&payload) {
+            let size = image.get_size();
+            let png = image.to_png().map_err(clipboard_error)?;
+            return Ok(Some((png.get_bytes().to_vec(), size)));
+        }
     }
-    Ok(clipboard_image(context))
-}
 
-fn clipboard_image(context: &ClipboardContext) -> Option<clipboard_rs::RustImageData> {
-    [
-        "public.png",
-        "PNG",
-        "image/png",
-        "public.tiff",
-        "TIFF",
-        "image/tiff",
-    ]
-    .into_iter()
-    .find_map(|format| {
-        context
-            .get_buffer(format)
-            .ok()
-            .and_then(|payload| clipboard_rs::RustImageData::from_bytes(&payload).ok())
-    })
-    .or_else(|| context.get_image().ok())
+    let Ok(image) = context.get_image() else {
+        return Ok(None);
+    };
+    let size = image.get_size();
+    let png = image.to_png().map_err(clipboard_error)?;
+    Ok(Some((png.get_bytes().to_vec(), size)))
 }
 
 fn classify_text(text: &str) -> ContentType {
@@ -467,5 +555,90 @@ mod tests {
         )
         .unwrap();
         assert_eq!(blank[0].as_str().unwrap(), "");
+    }
+
+    struct MockReader {
+        formats: Vec<String>,
+        png: Option<Vec<u8>>,
+        buffer_reads: std::cell::Cell<usize>,
+        get_image_calls: std::cell::Cell<usize>,
+    }
+
+    impl CaptureReader for MockReader {
+        fn available_formats(&self) -> clipboard_rs::Result<Vec<String>> {
+            Ok(self.formats.clone())
+        }
+
+        fn get_buffer(&self, format: &str) -> clipboard_rs::Result<Vec<u8>> {
+            self.buffer_reads.set(self.buffer_reads.get() + 1);
+            if format == "public.png" {
+                self.png.clone().ok_or_else(|| "missing".into())
+            } else {
+                Err("missing".into())
+            }
+        }
+
+        fn get_files(&self) -> clipboard_rs::Result<Vec<String>> {
+            Err("no files".into())
+        }
+
+        fn get_image(&self) -> clipboard_rs::Result<clipboard_rs::RustImageData> {
+            self.get_image_calls.set(self.get_image_calls.get() + 1);
+            Err("no image".into())
+        }
+
+        fn get_text(&self) -> clipboard_rs::Result<String> {
+            Err("no text".into())
+        }
+
+        fn get_html(&self) -> clipboard_rs::Result<String> {
+            Err("no html".into())
+        }
+
+        fn get_rich_text(&self) -> clipboard_rs::Result<String> {
+            Err("no rtf".into())
+        }
+    }
+
+    #[test]
+    fn png_passthrough_reads_buffer_once_and_preserves_exact_bytes() {
+        let mut png = include_bytes!("../../../static/app-icon.png").to_vec();
+        png.extend_from_slice(b"trailing-metadata");
+        let reader = MockReader {
+            formats: vec!["public.png".into()],
+            png: Some(png.clone()),
+            buffer_reads: std::cell::Cell::new(0),
+            get_image_calls: std::cell::Cell::new(0),
+        };
+        let clip = read_clip(&reader).unwrap().unwrap();
+        assert_eq!(reader.buffer_reads.get(), 1);
+        assert_eq!(reader.get_image_calls.get(), 0);
+        assert_eq!(clip.content_type, ContentType::Image);
+        assert_eq!(clip.flavors[0].payload, png);
+        assert!(clip.metadata.width.is_some() && clip.metadata.height.is_some());
+    }
+
+    #[test]
+    fn oversized_and_corrupt_png_buffers_are_handled_safely() {
+        let oversized = MockReader {
+            formats: vec!["public.png".into()],
+            png: Some(vec![0u8; MAX_CAPTURE_BYTES + 1]),
+            buffer_reads: std::cell::Cell::new(0),
+            get_image_calls: std::cell::Cell::new(0),
+        };
+        assert!(matches!(
+            read_clip(&oversized),
+            Err(AppError::Validation(_))
+        ));
+        assert_eq!(oversized.buffer_reads.get(), 1);
+
+        let corrupt = MockReader {
+            formats: vec!["public.png".into()],
+            png: Some(b"not-a-png".to_vec()),
+            buffer_reads: std::cell::Cell::new(0),
+            get_image_calls: std::cell::Cell::new(0),
+        };
+        assert!(read_clip(&corrupt).unwrap().is_none());
+        assert_eq!(corrupt.get_image_calls.get(), 1);
     }
 }

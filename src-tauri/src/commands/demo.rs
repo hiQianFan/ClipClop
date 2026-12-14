@@ -26,9 +26,10 @@ pub fn enter_demo_mode(
     preview_state: State<'_, PreviewState>,
 ) -> AppResult<RuntimeMode> {
     let language = state.settings.get_stored()?.language;
+    let revision = state.history.revision_handle();
     state.history.reset_demo(
         |environment| demo::cleanup_environment(&app, environment),
-        || demo::create_environment(&app, language),
+        || demo::create_environment(&app, language, revision),
         |environment| {
             if preview_state.is_active() {
                 environment
@@ -38,7 +39,7 @@ pub fn enter_demo_mode(
             Ok(())
         },
     )?;
-    notify(&app, RuntimeMode::Demo);
+    notify(&app, &state, RuntimeMode::Demo);
     Ok(RuntimeMode::Demo)
 }
 
@@ -57,12 +58,17 @@ pub fn exit_demo_mode(
         demo::cleanup_environment(&app, environment)
     })?;
     if changed {
-        notify(&app, RuntimeMode::Real);
+        notify(&app, &state, RuntimeMode::Real);
     }
     Ok(RuntimeMode::Real)
 }
 
-fn notify(app: &AppHandle, mode: RuntimeMode) {
+fn notify(app: &AppHandle, state: &State<'_, AppState>, mode: RuntimeMode) {
     let _ = app.emit("runtime_mode_changed", mode);
-    let _ = app.emit("history_changed", serde_json::json!({ "latest_id": null }));
+    if let Ok(change) = state
+        .history
+        .with_current(|environment| Ok(environment.history.publish("runtime", [])))
+    {
+        let _ = app.emit("history_changed", change);
+    }
 }

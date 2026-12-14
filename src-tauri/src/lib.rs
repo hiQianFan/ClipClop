@@ -35,7 +35,10 @@ use commands::{
 use settings::{validate_hotkey, Settings, DEFAULT_HOTKEY, SETTINGS_KEY};
 use state::AppState;
 use storage::Database;
-use tauri::{Manager, WindowEvent};
+use tauri::{
+    http::{header, Request, Response, StatusCode},
+    Manager, UriSchemeContext, WindowEvent,
+};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 use tauri_plugin_log::{Target, TargetKind};
 
@@ -72,6 +75,52 @@ fn build_log_plugin<R: tauri::Runtime>() -> tauri::plugin::TauriPlugin<R> {
         .build()
 }
 
+fn asset_protocol_response<R: tauri::Runtime>(
+    context: UriSchemeContext<'_, R>,
+    request: Request<Vec<u8>>,
+) -> Response<Vec<u8>> {
+    let path = request.uri().path().trim_matches('/');
+    let mut parts = path.split('/');
+    let generation = parts.next().and_then(|value| value.parse::<u64>().ok());
+    let kind = parts.next();
+    let id = parts.next();
+    let index = parts.next().and_then(|value| value.parse::<usize>().ok());
+    let result = if generation
+        == Some(
+            context
+                .app_handle()
+                .state::<AppState>()
+                .history
+                .generation(),
+        ) {
+        match (kind, id) {
+            (Some(kind), Some(id)) => context
+                .app_handle()
+                .state::<AppState>()
+                .history
+                .with_current(|environment| {
+                    environment.assets.read_protocol_asset(kind, id, index)
+                }),
+            _ => Err(error::AppError::NotFound),
+        }
+    } else {
+        Err(error::AppError::NotFound)
+    };
+    match result {
+        Ok((mime, bytes)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, mime)
+            .header("Cache-Control", "no-store")
+            .header("Access-Control-Allow-Origin", "*")
+            .body(bytes.as_ref().to_vec())
+            .unwrap_or_else(|_| Response::new(Vec::new())),
+        Err(_) => Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .body(Vec::new())
+            .unwrap_or_else(|_| Response::new(Vec::new())),
+    }
+}
+
 #[cfg(target_os = "macos")]
 tauri_nspanel::tauri_panel! {
     panel!(ClipboardPanel {
@@ -86,6 +135,7 @@ tauri_nspanel::tauri_panel! {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
+        .register_uri_scheme_protocol("clipclop-asset", asset_protocol_response)
         .plugin(build_log_plugin())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -143,6 +193,7 @@ pub fn run() {
             if let Err(error) = demo::cleanup_stale(app.handle()) {
                 log::warn!("failed to clean stale demo files: {error}");
             }
+            commands::cleanup_stale_downloads(app.handle());
 
             #[cfg(target_os = "macos")]
             {
@@ -166,7 +217,7 @@ pub fn run() {
                     startup_settings.hotkey = DEFAULT_HOTKEY.into();
                     database.set_setting(SETTINGS_KEY, &startup_settings)?;
                 }
-                let app_state = AppState::new(database);
+                let app_state = AppState::with_cache(database, app.path().app_cache_dir().ok());
                 app_state.onboarding.initialize(database_existed)?;
                 Ok((app_state, startup_settings))
             })();
@@ -180,6 +231,7 @@ pub fn run() {
             let startup_hotkey = startup_settings.hotkey.clone();
             app.manage(app_state);
             app.manage(window::PanelLifecycleState::default());
+            app.manage(window::IdleReclaimState::default());
             app.manage(window::QuickSelectionState::default());
             app.manage(window::PreviewState::default());
             app.manage(HotkeyRecordingState::default());

@@ -1,10 +1,13 @@
 use std::{
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, RwLock,
+    },
 };
 
 use crate::{
-    assets::AssetService,
+    assets::{AssetService, DerivedDiskCache},
     error::{AppError, AppResult},
     history::HistoryService,
     onboarding::OnboardingService,
@@ -23,10 +26,27 @@ pub struct HistoryEnvironment {
 }
 
 impl HistoryEnvironment {
+    #[cfg(test)]
     pub(crate) fn new(database: Arc<Database>, cache_namespace: &'static str) -> Self {
-        let history = HistoryService::new(database);
+        Self::with_options(database, cache_namespace, None, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub(crate) fn with_options(
+        database: Arc<Database>,
+        cache_namespace: &'static str,
+        cache_dir: Option<PathBuf>,
+        revision: Arc<AtomicU64>,
+    ) -> Self {
+        let history = HistoryService::with_revision(database, revision);
+        let disk_cache = cache_dir.and_then(|dir| match DerivedDiskCache::open(dir) {
+            Ok(cache) => Some(cache),
+            Err(error) => {
+                log::warn!("derived disk cache disabled: {error}");
+                None
+            }
+        });
         Self {
-            assets: AssetService::new(history.clone()),
+            assets: AssetService::new(history.clone(), disk_cache),
             external_preview: ExternalPreviewService::with_cache_namespace(
                 history.clone(),
                 cache_namespace,
@@ -50,16 +70,39 @@ struct HistoryRuntimeState {
 #[derive(Clone)]
 pub struct HistoryRuntime {
     state: Arc<RwLock<HistoryRuntimeState>>,
+    revision: Arc<AtomicU64>,
+    generation: Arc<AtomicU64>,
 }
 
 impl HistoryRuntime {
-    fn new(database: Arc<Database>) -> Self {
+    #[cfg(test)]
+    pub(crate) fn new(database: Arc<Database>) -> Self {
+        Self::with_cache(database, None)
+    }
+
+    pub(crate) fn with_cache(database: Arc<Database>, cache_dir: Option<PathBuf>) -> Self {
+        let revision = Arc::new(AtomicU64::new(0));
         Self {
             state: Arc::new(RwLock::new(HistoryRuntimeState {
-                real: HistoryEnvironment::new(database, "external-preview"),
+                real: HistoryEnvironment::with_options(
+                    database,
+                    "external-preview",
+                    cache_dir,
+                    revision.clone(),
+                ),
                 demo: None,
             })),
+            revision,
+            generation: Arc::new(AtomicU64::new(1)),
         }
+    }
+
+    pub(crate) fn revision_handle(&self) -> Arc<AtomicU64> {
+        self.revision.clone()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed)
     }
 
     pub fn with_current<T>(
@@ -74,7 +117,12 @@ impl HistoryRuntime {
     }
 
     pub fn is_demo(&self) -> AppResult<bool> {
-        Ok(self.lock()?.demo.is_some())
+        Ok(self
+            .state
+            .read()
+            .map_err(|_| AppError::Storage("history runtime lock poisoned".into()))?
+            .demo
+            .is_some())
     }
 
     pub fn replace_demo(
@@ -87,6 +135,7 @@ impl HistoryRuntime {
             cleanup(current)?;
         }
         state.demo = Some(environment);
+        self.generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -109,6 +158,7 @@ impl HistoryRuntime {
             }
         }
         state.demo = Some(replacement);
+        self.generation.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -122,6 +172,7 @@ impl HistoryRuntime {
         };
         cleanup(current)?;
         state.demo = None;
+        self.generation.fetch_add(1, Ordering::Relaxed);
         Ok(true)
     }
 
@@ -141,9 +192,13 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(database: Database) -> Self {
+        Self::with_cache(database, None)
+    }
+
+    pub fn with_cache(database: Database, cache_dir: Option<PathBuf>) -> Self {
         let database = Arc::new(database);
         Self {
-            history: HistoryRuntime::new(database.clone()),
+            history: HistoryRuntime::with_cache(database.clone(), cache_dir),
             paste: PasteController::default(),
             settings: SettingsService::new(database.clone()),
             onboarding: OnboardingService::new(database),

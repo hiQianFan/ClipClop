@@ -1,8 +1,8 @@
-use tauri::{AppHandle, State, WebviewWindow};
+use tauri::{AppHandle, Emitter, State, WebviewWindow};
 
 use crate::{
     error::AppResult,
-    history::{ClipDetail, HistoryFacets, HistoryPage, HistoryQuery},
+    history::{ClipDetail, ContentType, HistoryFacets, HistoryPage, HistoryQuery},
     paste::PasteOutcome,
     state::AppState,
     window::{self, HideReason, QuickSelectionState},
@@ -11,9 +11,22 @@ use crate::{
 
 #[tauri::command]
 pub fn query_history(state: State<'_, AppState>, request: HistoryQuery) -> AppResult<HistoryPage> {
-    state
+    let generation = state.history.generation();
+    let mut page = state
         .history
-        .with_current(|environment| environment.history.query(&request))
+        .with_current(|environment| environment.history.query(&request))?;
+    if state.history.generation() != generation {
+        return Err(crate::error::AppError::Validation("STALE_OPERATION".into()));
+    }
+    for item in &mut page.items {
+        if item.content_type == ContentType::Image {
+            item.thumbnail_url = Some(crate::assets::protocol_url(
+                generation,
+                &format!("thumbnail/{}", item.id),
+            ));
+        }
+    }
+    Ok(page)
 }
 
 #[tauri::command]
@@ -44,39 +57,71 @@ pub fn get_clip(state: State<'_, AppState>, id: String) -> AppResult<ClipDetail>
 }
 
 #[tauri::command]
-pub fn set_clip_favorite(state: State<'_, AppState>, id: String, favorite: bool) -> AppResult<()> {
-    state
-        .history
-        .with_current(|environment| environment.history.set_favorite(&id, favorite))
+pub fn set_clip_favorite(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    favorite: bool,
+) -> AppResult<()> {
+    let change = state.history.with_current(|environment| {
+        environment.history.set_favorite(&id, favorite)?;
+        Ok(environment.history.publish("favorite", [id.clone()]))
+    })?;
+    let _ = app.emit("history_changed", change);
+    Ok(())
 }
 
 #[tauri::command]
-pub fn delete_clip(app: AppHandle, state: State<'_, AppState>, id: String) -> AppResult<()> {
-    state.history.with_current(|environment| {
-        clip_actions::delete_clip(
-            &app,
-            &environment.history,
-            &environment.external_preview,
-            &id,
-        )
+pub async fn delete_clip(app: AppHandle, state: State<'_, AppState>, id: String) -> AppResult<()> {
+    let history = state.history.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let change = history.with_current(|environment| {
+            clip_actions::delete_clip(
+                &app,
+                &environment.history,
+                &environment.assets,
+                &environment.external_preview,
+                &id,
+            )
+        })?;
+        let _ = app.emit("history_changed", change);
+        Ok(())
     })
+    .await
+    .map_err(|_| crate::error::AppError::Platform("history deletion task failed".into()))?
 }
 
 #[tauri::command]
-pub fn clear_history(app: AppHandle, state: State<'_, AppState>) -> AppResult<u64> {
-    state.history.with_current(|environment| {
-        clip_actions::clear_history(&app, &environment.history, &environment.external_preview)
+pub async fn clear_history(app: AppHandle, state: State<'_, AppState>) -> AppResult<u64> {
+    let history = state.history.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let (removed, change) = history.with_current(|environment| {
+            clip_actions::clear_history(
+                &app,
+                &environment.history,
+                &environment.assets,
+                &environment.external_preview,
+            )
+        })?;
+        if let Some(change) = change {
+            let _ = app.emit("history_changed", change);
+        }
+        Ok(removed)
     })
+    .await
+    .map_err(|_| crate::error::AppError::Platform("history clear task failed".into()))?
 }
 
 #[tauri::command]
 pub fn copy_clip(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     plain_text: Option<bool>,
 ) -> AppResult<bool> {
     state.history.with_current(|environment| {
         clip_actions::copy_clip(
+            &app,
             &environment.history,
             &state.settings,
             &id,

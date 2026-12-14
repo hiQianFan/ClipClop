@@ -1,11 +1,14 @@
 use serde::Serialize;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{async_runtime::JoinHandle, AppHandle, Emitter, Manager, Runtime, State};
 use tauri_plugin_updater::{Update, UpdaterExt};
+use uuid::Uuid;
 
 const DOWNLOAD_EVENT: &str = "clipclop://update-download";
 const RETRY_ATTEMPTS: u32 = 3;
+const PENDING_UPDATE_DIR: &str = "pending-update";
 
 #[derive(Default)]
 pub struct UpdaterDownloadState(Mutex<DownloadState>);
@@ -21,7 +24,37 @@ struct DownloadState {
 struct DownloadedUpdate {
     version: String,
     update: Update,
-    bytes: Vec<u8>,
+    path: PathBuf,
+}
+
+impl Drop for DownloadedUpdate {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub fn cleanup_stale_downloads<R: Runtime>(app: &AppHandle<R>) {
+    if let Ok(cache_dir) = app.path().app_cache_dir() {
+        prune_pending_updates_in(&cache_dir.join(PENDING_UPDATE_DIR));
+    }
+}
+
+fn prune_pending_updates_in(dir: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(dir) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            log::warn!("failed to clean pending update directory: {error}");
+        }
+    }
+}
+
+fn write_staged_update(dir: &Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(dir).map_err(|error| error.to_string())?;
+    let path = dir.join(format!("{}.bin", Uuid::now_v7()));
+    if let Err(error) = std::fs::write(&path, bytes) {
+        let _ = std::fs::remove_file(&path);
+        return Err(error.to_string());
+    }
+    Ok(path)
 }
 
 fn invalidate(state: &mut DownloadState) -> u64 {
@@ -172,18 +205,26 @@ pub async fn start_update_download<R: Runtime>(
                 }
             }
             let (update, bytes) = completed.ok_or_else(|| "Update download failed".to_owned())?;
+            let staged_dir = app_for_task
+                .path()
+                .app_cache_dir()
+                .map_err(|error| error.to_string())?
+                .join(PENDING_UPDATE_DIR);
+            let path = write_staged_update(&staged_dir, &bytes)?;
+            drop(bytes);
 
             let mut state = state_for_task
                 .0
                 .lock()
                 .map_err(|_| "updater state lock poisoned")?;
             if !is_current(&state, generation) {
+                let _ = std::fs::remove_file(&path);
                 return Ok(());
             }
             state.downloaded = Some(DownloadedUpdate {
                 version: expected_version,
                 update,
-                bytes,
+                path,
             });
             emit(&app_for_task, &task_request_id, "finished", Some(100), None);
             state.task = None;
@@ -255,7 +296,7 @@ pub fn install_downloaded_update(
     state: State<'_, UpdaterDownloadState>,
     expected_version: String,
 ) -> Result<(), String> {
-    let (update, bytes) = {
+    let (update, path) = {
         let state = state.0.lock().map_err(|_| "updater state lock poisoned")?;
         let downloaded = state
             .downloaded
@@ -264,8 +305,9 @@ pub fn install_downloaded_update(
         if downloaded.version != expected_version {
             return Err("UPDATE_CHANGED".to_owned());
         }
-        (downloaded.update.clone(), downloaded.bytes.clone())
+        (downloaded.update.clone(), downloaded.path.clone())
     };
+    let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
     update.install(&bytes).map_err(|error| error.to_string())?;
     let mut state = state.0.lock().map_err(|_| "updater state lock poisoned")?;
     if state
@@ -313,5 +355,15 @@ mod tests {
         state.request_id = None;
         invalidate(&mut state);
         assert!(!should_register_task(&state, generation, "request"));
+    }
+
+    #[test]
+    fn staged_updates_write_to_disk_and_cleanup_on_prune() {
+        let temp = tempfile::tempdir().unwrap();
+        let staged = super::write_staged_update(temp.path(), b"installer-bytes").unwrap();
+        assert!(staged.is_file());
+        assert_eq!(std::fs::read(&staged).unwrap(), b"installer-bytes");
+        super::prune_pending_updates_in(temp.path());
+        assert!(!staged.exists());
     }
 }

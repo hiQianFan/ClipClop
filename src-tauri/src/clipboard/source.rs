@@ -12,6 +12,7 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
+#[cfg(not(target_os = "macos"))]
 use std::thread;
 use std::time::{Duration, Instant};
 #[cfg(target_os = "windows")]
@@ -28,10 +29,9 @@ use windows_sys::Win32::{
 use clipboard_rs::Clipboard;
 use clipboard_rs::ClipboardContext;
 
-use crate::{
-    error::{AppError, AppResult},
-    history::SourceApp,
-};
+#[cfg(not(target_os = "macos"))]
+use crate::error::AppError;
+use crate::{error::AppResult, history::SourceApp};
 
 const RECENT_SOURCE_MAX_AGE: Duration = Duration::from_secs(2);
 #[cfg(target_os = "macos")]
@@ -46,6 +46,15 @@ struct RecentSource {
 static RECENT_SOURCE: OnceLock<Mutex<Option<RecentSource>>> = OnceLock::new();
 
 pub(crate) fn source_app(clipboard: &ClipboardContext) -> Option<SourceApp> {
+    #[cfg(target_os = "macos")]
+    {
+        tauri_nspanel::objc2::rc::autoreleasepool(|_| resolve_source_app(clipboard))
+    }
+    #[cfg(not(target_os = "macos"))]
+    resolve_source_app(clipboard)
+}
+
+fn resolve_source_app(clipboard: &ClipboardContext) -> Option<SourceApp> {
     #[cfg(target_os = "macos")]
     if let Ok(formats) = clipboard.available_formats() {
         if let Some(source) = remote_clipboard_source(&formats) {
@@ -111,6 +120,54 @@ fn remember_source(source: SourceApp) {
     }
 }
 
+#[cfg(target_os = "macos")]
+pub(crate) fn start_source_tracker() -> AppResult<()> {
+    use block2::RcBlock;
+    use objc::{msg_send, sel, sel_impl};
+    use objc2_foundation::{
+        NSNotification, NSNotificationCenter, NSNotificationName, NSOperationQueue,
+    };
+    use std::sync::Once;
+    use tauri_nspanel::objc2::rc::Retained;
+
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        tauri_nspanel::objc2::rc::autoreleasepool(|_| {
+            if let Some(source) = frontmost_source_app() {
+                remember_source(source);
+            }
+            let workspace = unsafe { NSWorkspace::sharedWorkspace() };
+            let center_ptr: *mut NSNotificationCenter =
+                unsafe { msg_send![workspace.0, notificationCenter] };
+            let Some(center) = (unsafe { Retained::retain(center_ptr) }) else {
+                log::warn!("workspace notification center unavailable for source tracking");
+                return;
+            };
+            let name =
+                NSNotificationName::from_str("NSWorkspaceDidActivateApplicationNotification");
+            let block = RcBlock::new(move |_notification: std::ptr::NonNull<NSNotification>| {
+                tauri_nspanel::objc2::rc::autoreleasepool(|_| {
+                    if let Some(source) = frontmost_source_app() {
+                        remember_source(source);
+                    }
+                });
+            });
+            let observer = unsafe {
+                center.addObserverForName_object_queue_usingBlock(
+                    Some(&name),
+                    None,
+                    Some(&NSOperationQueue::mainQueue()),
+                    &block,
+                )
+            };
+            // NSNotificationCenter retains the observer for the application's lifetime.
+            drop(observer);
+        });
+    });
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
 pub(crate) fn start_source_tracker() -> AppResult<()> {
     thread::Builder::new()
         .name("clipclop-source".into())
@@ -118,7 +175,7 @@ pub(crate) fn start_source_tracker() -> AppResult<()> {
             if let Some(source) = window_source_app() {
                 remember_source(source);
             }
-            thread::sleep(Duration::from_millis(150));
+            thread::sleep(Duration::from_millis(250));
         })
         .map(|_| ())
         .map_err(|error| AppError::Platform(error.to_string()))

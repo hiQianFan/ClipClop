@@ -17,7 +17,11 @@ pub fn get_preview_capability() -> crate::preview::PreviewCapability {
 #[tauri::command]
 pub async fn get_clip_asset(state: State<'_, AppState>, id: String) -> AppResult<PreviewResource> {
     let history = state.history.clone();
-    run_blocking(move || history.with_current(|environment| environment.assets.asset(&id))).await
+    let generation = history.generation();
+    run_blocking(move || {
+        history.with_current(|environment| environment.assets.probe_image_asset(&id, generation))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -27,8 +31,10 @@ pub async fn get_clip_file_asset(
     index: usize,
 ) -> AppResult<PreviewResource> {
     let history = state.history.clone();
+    let generation = history.generation();
     run_blocking(move || {
-        history.with_current(|environment| environment.assets.file_asset(&id, index))
+        history
+            .with_current(|environment| environment.assets.probe_file_asset(&id, index, generation))
     })
     .await
 }
@@ -39,8 +45,11 @@ pub async fn get_clip_thumbnail(
     id: String,
 ) -> AppResult<PreviewResource> {
     let history = state.history.clone();
-    run_blocking(move || history.with_current(|environment| environment.assets.thumbnail(&id)))
-        .await
+    let generation = history.generation();
+    run_blocking(move || {
+        history.with_current(|environment| environment.assets.probe_thumbnail(&id, generation))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -83,8 +92,10 @@ pub async fn get_source_app_icon(
     id: String,
 ) -> AppResult<PreviewResource> {
     let history = state.history.clone();
+    let generation = history.generation();
     run_blocking(move || {
-        history.with_current(|environment| environment.assets.source_app_icon(&id))
+        history
+            .with_current(|environment| environment.assets.probe_source_app_icon(&id, generation))
     })
     .await
 }

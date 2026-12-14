@@ -125,25 +125,26 @@ pub fn update(
             ));
         }
     }
-    let removed = match history.with_current(|environment| {
+    let retention_change = match history.with_current(|environment| {
         crate::workflows::clip_actions::apply_retention(
             app,
             &environment.history,
+            &environment.assets,
             &environment.external_preview,
             saved.retention_days,
             saved.history_limit,
         )
     }) {
-        Ok(removed) => removed,
+        Ok(change) => change,
         Err(error) => {
             log::warn!(
                 "settings saved but immediate history cleanup failed; capture will retry: {error}"
             );
-            0
+            None
         }
     };
-    if removed > 0 {
-        let _ = app.emit("history_changed", serde_json::json!({ "latest_id": null }));
+    if let Some(change) = retention_change {
+        let _ = app.emit("history_changed", change);
     }
     if let Err(error) = app.emit(
         "settings_changed",

@@ -75,6 +75,8 @@ const ONBOARDING_TEXT: &[u8] = b"ClipClop";
 #[cfg(any(target_os = "macos", target_os = "windows", test))]
 const ONBOARDING_LINK: &[u8] = b"https://github.com/hiQianFan/ClipClop";
 
+const MAX_EXTERNAL_PREVIEW_BYTES: u64 = 50 * 1024 * 1024;
+
 #[derive(Clone)]
 pub struct ExternalPreviewService {
     history: HistoryService,
@@ -103,10 +105,9 @@ impl ExternalPreviewService {
         match detail.summary.content_type {
             ContentType::File => open_file(app, &detail, 0),
             ContentType::Image => {
-                let flavors = self.history.flavors(id)?;
-                let png = flavors
-                    .iter()
-                    .find(|flavor| flavor.format == "image/png")
+                let png = self
+                    .history
+                    .flavor(id, "image/png")?
                     .ok_or(AppError::NotFound)?;
                 let path = preview_path(app, self.cache_namespace, id, "png")?;
                 self.publish_preview(id, &path, &png.payload)?;
@@ -228,6 +229,9 @@ impl ExternalPreviewService {
             let _ = std::fs::remove_file(temporary);
             return Err(AppError::Platform(error.to_string()));
         }
+        if let Some(dir) = path.parent() {
+            prune_cached_previews(dir, MAX_EXTERNAL_PREVIEW_BYTES);
+        }
         Ok(())
     }
 
@@ -241,10 +245,9 @@ impl ExternalPreviewService {
                 Ok(path)
             }
             ContentType::Image => {
-                let flavors = self.history.flavors(id)?;
-                let png = flavors
-                    .iter()
-                    .find(|flavor| flavor.format == "image/png")
+                let png = self
+                    .history
+                    .flavor(id, "image/png")?
                     .ok_or(AppError::NotFound)?;
                 let path = preview_path(app, self.cache_namespace, id, "png")?;
                 self.publish_preview(id, &path, &png.payload)?;
@@ -335,6 +338,39 @@ fn write_preview_temp(path: &Path, bytes: &[u8]) -> AppResult<PathBuf> {
     let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::now_v7()));
     std::fs::write(&temporary, bytes).map_err(|error| AppError::Platform(error.to_string()))?;
     Ok(temporary)
+}
+
+fn prune_cached_previews(dir: &Path, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files = Vec::new();
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() || path.extension().is_some_and(|ext| ext == "tmp") {
+            continue;
+        }
+        let len = meta.len();
+        total = total.saturating_add(len);
+        let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+        files.push((modified, len, path));
+    }
+    if total <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|(modified, _, _)| *modified);
+    for (_, len, path) in files {
+        if total <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(path).is_ok() {
+            total = total.saturating_sub(len);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -437,5 +473,24 @@ mod tests {
             ));
             assert!(!path.exists());
         }
+    }
+
+    #[test]
+    fn prunes_oldest_external_previews_when_over_budget() {
+        use std::time::{Duration, SystemTime};
+        let temp = tempfile::tempdir().unwrap();
+        let old = temp.path().join("old.png");
+        let new = temp.path().join("new.png");
+        std::fs::write(&old, vec![1u8; 512]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(100))
+            .unwrap();
+        std::fs::write(&new, vec![2u8; 512]).unwrap();
+        prune_cached_previews(temp.path(), 512);
+        assert!(!old.exists());
+        assert!(new.exists());
     }
 }
