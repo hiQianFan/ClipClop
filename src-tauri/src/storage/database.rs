@@ -1,4 +1,5 @@
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 
@@ -6,6 +7,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::{params, params_from_iter, types::Value, Connection, OptionalExtension, Row};
 use uuid::Uuid;
 
+use super::blobs::{BlobStore, INLINE_BLOB_THRESHOLD};
 use crate::error::{AppError, AppResult};
 use crate::history::{
     ClipDetail, ClipSummary, ContentType, Flavor, FlavorInfo, HistoryFacets, HistoryPage,
@@ -15,8 +17,15 @@ use crate::history::{
 #[cfg(test)]
 use super::migrations::{SCHEMA, SCHEMA_VERSION};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlavorData {
+    Inline(Vec<u8>),
+    File(PathBuf),
+}
+
 pub struct Database {
     connection: Mutex<Connection>,
+    blobs: Option<BlobStore>,
     // Kept until after the SQLite connection closes. Never unlink a live lock file.
     _lock: Option<std::fs::File>,
 }
@@ -42,8 +51,18 @@ impl Database {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         super::migrations::initialize(&mut connection, Some(path))?;
         connection.pragma_update(None, "journal_mode", "WAL")?;
+        configure_memory_bounds(&connection)?;
+        let blobs = BlobStore::open(path.with_extension("blobs"))?;
+        if let Ok(referenced) = collect_all_blob_paths(&connection) {
+            if let Err(error) =
+                blobs.prune_orphans(&referenced, std::time::Duration::from_secs(300))
+            {
+                log::warn!("startup blob orphan sweep skipped: {error}");
+            }
+        }
         Ok(Self {
             connection: Mutex::new(connection),
+            blobs: Some(blobs),
             _lock: Some(lock),
         })
     }
@@ -55,8 +74,10 @@ impl Database {
     fn from_connection(mut connection: Connection) -> AppResult<Self> {
         connection.pragma_update(None, "foreign_keys", "ON")?;
         super::migrations::initialize(&mut connection, None)?;
+        configure_memory_bounds(&connection)?;
         Ok(Self {
             connection: Mutex::new(connection),
+            blobs: None,
             _lock: None,
         })
     }
@@ -69,61 +90,79 @@ impl Database {
 
     pub fn capture_clip(&self, clip: &NewClip) -> AppResult<String> {
         let mut connection = self.connection()?;
-        let transaction = connection.transaction()?;
-        let captured_at = timestamp(clip.created_at);
-        let existing_id = transaction
-            .query_row(
-                "SELECT id FROM clips WHERE content_hash = ?1 ORDER BY created_at DESC LIMIT 1",
-                [&clip.content_hash],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?;
-        if let Some(id) = existing_id {
+        let mut written_blobs = Vec::new();
+        let result = (|| -> AppResult<String> {
+            let transaction = connection.transaction()?;
+            let captured_at = timestamp(clip.created_at);
+            let existing_id = transaction
+                .query_row(
+                    "SELECT id FROM clips WHERE content_hash = ?1 ORDER BY created_at DESC LIMIT 1",
+                    [&clip.content_hash],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?;
+            if let Some(id) = existing_id {
+                let source_id = clip.source_app.as_ref().map(|source| source.id.as_str());
+                let source_name = clip.source_app.as_ref().map(|source| source.name.as_str());
+                transaction.execute(
+                    "UPDATE clips SET last_used_at = ?1, sort_at = ?1, source_id = ?2, source_name = ?3 WHERE id = ?4",
+                    params![captured_at, source_id, source_name, id],
+                )?;
+                transaction.execute(
+                    "UPDATE clips_fts SET source_name = ?1 WHERE clip_id = ?2",
+                    params![source_name, id],
+                )?;
+                transaction.commit()?;
+                return Ok(id);
+            }
+            let id = Uuid::now_v7().to_string();
+            let byte_size: usize = clip.flavors.iter().map(|flavor| flavor.payload.len()).sum();
             let source_id = clip.source_app.as_ref().map(|source| source.id.as_str());
             let source_name = clip.source_app.as_ref().map(|source| source.name.as_str());
             transaction.execute(
-                "UPDATE clips SET last_used_at = ?1, sort_at = ?1, source_id = ?2, source_name = ?3 WHERE id = ?4",
-                params![captured_at, source_id, source_name, id],
+                "INSERT INTO clips (id, content_type, plain_text, preview, source_id, source_name, created_at, last_used_at, sort_at, content_hash, byte_size, metadata_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?7, ?8, ?9, ?10)",
+                params![
+                    id,
+                    clip.content_type.to_string(),
+                    clip.plain_text,
+                    clip.preview,
+                    source_id,
+                    source_name,
+                    captured_at,
+                    clip.content_hash,
+                    byte_size as i64,
+                    serde_json::to_string(&clip.metadata)?,
+                ],
             )?;
+            for flavor in &clip.flavors {
+                if let Some(blobs) = &self.blobs {
+                    if flavor.payload.len() > INLINE_BLOB_THRESHOLD {
+                        let blob_key = blobs.write(&flavor.payload)?;
+                        written_blobs.push(blob_key.clone());
+                        transaction.execute(
+                            "INSERT INTO clip_flavors (clip_id, format, inline_data, blob_path, byte_size) VALUES (?1, ?2, NULL, ?3, ?4)",
+                            params![id, flavor.format, blob_key, flavor.payload.len() as i64],
+                        )?;
+                        continue;
+                    }
+                }
+                transaction.execute(
+                    "INSERT INTO clip_flavors (clip_id, format, inline_data, blob_path, byte_size) VALUES (?1, ?2, ?3, NULL, ?4)",
+                    params![id, flavor.format, flavor.payload, flavor.payload.len() as i64],
+                )?;
+            }
             transaction.execute(
-                "UPDATE clips_fts SET source_name = ?1 WHERE clip_id = ?2",
-                params![source_name, id],
+                "INSERT INTO clips_fts (clip_id, plain_text, preview, source_name) VALUES (?1, ?2, ?3, ?4)",
+                params![id, clip.plain_text, clip.preview, source_name],
             )?;
             transaction.commit()?;
-            return Ok(id);
+            Ok(id)
+        })();
+        if result.is_err() && !written_blobs.is_empty() {
+            cleanup_unreferenced_blobs(&connection, self.blobs.as_ref(), written_blobs);
         }
-        let id = Uuid::now_v7().to_string();
-        let byte_size: usize = clip.flavors.iter().map(|flavor| flavor.payload.len()).sum();
-        let source_id = clip.source_app.as_ref().map(|source| source.id.as_str());
-        let source_name = clip.source_app.as_ref().map(|source| source.name.as_str());
-        transaction.execute(
-            "INSERT INTO clips (id, content_type, plain_text, preview, source_id, source_name, created_at, last_used_at, sort_at, content_hash, byte_size, metadata_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7, ?7, ?8, ?9, ?10)",
-            params![
-                id,
-                clip.content_type.to_string(),
-                clip.plain_text,
-                clip.preview,
-                source_id,
-                source_name,
-                captured_at,
-                clip.content_hash,
-                byte_size as i64,
-                serde_json::to_string(&clip.metadata)?,
-            ],
-        )?;
-        for flavor in &clip.flavors {
-            transaction.execute(
-                "INSERT INTO clip_flavors (clip_id, format, inline_data, byte_size) VALUES (?1, ?2, ?3, ?4)",
-                params![id, flavor.format, flavor.payload, flavor.payload.len() as i64],
-            )?;
-        }
-        transaction.execute(
-            "INSERT INTO clips_fts (clip_id, plain_text, preview, source_name) VALUES (?1, ?2, ?3, ?4)",
-            params![id, clip.plain_text, clip.preview, source_name],
-        )?;
-        transaction.commit()?;
-        Ok(id)
+        result
     }
 
     pub fn query_history(&self, request: &HistoryQuery) -> AppResult<HistoryPage> {
@@ -272,20 +311,93 @@ impl Database {
         })
     }
 
+    pub fn get_summary(&self, id: &str) -> AppResult<ClipSummary> {
+        self.connection()?
+            .query_row(
+                "SELECT id, content_type, preview, source_id, source_name, created_at, byte_size, metadata_json, last_used_at, favorited_at IS NOT NULL
+                 FROM clips WHERE id = ?1",
+                [id],
+                summary_from_row,
+            )
+            .optional()?
+            .ok_or(AppError::NotFound)
+    }
+
+    pub fn get_flavor(&self, id: &str, format: &str) -> AppResult<Option<Flavor>> {
+        let connection = self.connection()?;
+        let row = connection
+            .query_row(
+                "SELECT format, inline_data, blob_path FROM clip_flavors WHERE clip_id = ?1 AND format = ?2",
+                params![id, format],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<Vec<u8>>>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((format, inline_data, blob_path)) => {
+                let payload = resolve_flavor_payload(self.blobs.as_ref(), inline_data, blob_path)?;
+                Ok(Some(Flavor { format, payload }))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_flavor_location(&self, id: &str, format: &str) -> AppResult<Option<FlavorData>> {
+        let connection = self.connection()?;
+        let row = connection
+            .query_row(
+                "SELECT inline_data, blob_path FROM clip_flavors WHERE clip_id = ?1 AND format = ?2",
+                params![id, format],
+                |row| {
+                    Ok((
+                        row.get::<_, Option<Vec<u8>>>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        match row {
+            Some((Some(inline), _)) => Ok(Some(FlavorData::Inline(inline))),
+            Some((None, Some(blob_key))) => {
+                let path = self
+                    .blobs
+                    .as_ref()
+                    .and_then(|blobs| blobs.resolve_path(&blob_key))
+                    .ok_or_else(|| AppError::Storage("external blob store unavailable".into()))?;
+                Ok(Some(FlavorData::File(path)))
+            }
+            Some((None, None)) => Err(AppError::Storage("clip flavor has no payload".into())),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_flavors(&self, id: &str) -> AppResult<Vec<Flavor>> {
         let connection = self.connection()?;
         let mut statement = connection.prepare(
-            "SELECT format, inline_data FROM clip_flavors WHERE clip_id = ?1 ORDER BY format",
+            "SELECT format, inline_data, blob_path FROM clip_flavors WHERE clip_id = ?1 ORDER BY format",
         )?;
-        let flavors = statement
+        let rows = statement
             .query_map([id], |row| {
-                Ok(Flavor {
-                    format: row.get(0)?,
-                    payload: row.get(1)?,
-                })
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, Option<Vec<u8>>>(1)?,
+                    row.get::<_, Option<String>>(2)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(flavors)
+        drop(statement);
+        drop(connection);
+        rows.into_iter()
+            .map(|(format, inline_data, blob_path)| {
+                let payload = resolve_flavor_payload(self.blobs.as_ref(), inline_data, blob_path)?;
+                Ok(Flavor { format, payload })
+            })
+            .collect()
     }
 
     pub fn touch_clip(&self, id: &str, promote: bool) -> AppResult<bool> {
@@ -332,6 +444,16 @@ impl Database {
         Ok(ids.into_iter().collect())
     }
 
+    pub fn clear_candidate_ids(&self) -> AppResult<Vec<String>> {
+        let connection = self.connection()?;
+        let mut statement =
+            connection.prepare("SELECT id FROM clips WHERE favorited_at IS NULL")?;
+        let ids = statement
+            .query_map([], |row| row.get(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
     pub fn delete_clip_ids(&self, ids: &[String]) -> AppResult<u64> {
         if ids.is_empty() {
             return Ok(0);
@@ -341,6 +463,17 @@ impl Database {
         let placeholders = std::iter::repeat_n("?", ids.len())
             .collect::<Vec<_>>()
             .join(",");
+        let candidate_blobs = if self.blobs.is_some() {
+            let mut statement = transaction.prepare(&format!(
+                "SELECT DISTINCT blob_path FROM clip_flavors WHERE blob_path IS NOT NULL AND clip_id IN ({placeholders})"
+            ))?;
+            let rows = statement
+                .query_map(params_from_iter(ids), |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        } else {
+            Vec::new()
+        };
         transaction.execute(
             &format!("DELETE FROM clips_fts WHERE clip_id IN ({placeholders})"),
             params_from_iter(ids),
@@ -350,28 +483,115 @@ impl Database {
             params_from_iter(ids),
         )?;
         transaction.commit()?;
+        cleanup_unreferenced_blobs(&connection, self.blobs.as_ref(), candidate_blobs);
         Ok(changed as u64)
     }
 
     pub fn delete_clip(&self, id: &str) -> AppResult<()> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
+        let candidate_blobs = if self.blobs.is_some() {
+            let mut statement = transaction.prepare(
+                "SELECT DISTINCT blob_path FROM clip_flavors WHERE blob_path IS NOT NULL AND clip_id = ?1",
+            )?;
+            let rows = statement
+                .query_map([id], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        } else {
+            Vec::new()
+        };
         let changed = transaction.execute("DELETE FROM clips WHERE id = ?1", [id])?;
         if changed == 0 {
             return Err(AppError::NotFound);
         }
         transaction.execute("DELETE FROM clips_fts WHERE clip_id = ?1", [id])?;
         transaction.commit()?;
+        cleanup_unreferenced_blobs(&connection, self.blobs.as_ref(), candidate_blobs);
         Ok(())
     }
 
     pub fn clear(&self) -> AppResult<u64> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
+        let candidate_blobs = if self.blobs.is_some() {
+            let mut statement = transaction.prepare(
+                "SELECT DISTINCT cf.blob_path FROM clip_flavors cf
+                 JOIN clips c ON c.id = cf.clip_id
+                 WHERE cf.blob_path IS NOT NULL AND c.favorited_at IS NULL",
+            )?;
+            let rows = statement
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows
+        } else {
+            Vec::new()
+        };
         transaction.execute("DELETE FROM clips_fts WHERE clip_id IN (SELECT id FROM clips WHERE favorited_at IS NULL)", [])?;
         let changed = transaction.execute("DELETE FROM clips WHERE favorited_at IS NULL", [])?;
         transaction.commit()?;
+        cleanup_unreferenced_blobs(&connection, self.blobs.as_ref(), candidate_blobs);
         Ok(changed as u64)
+    }
+
+    pub fn reclaim_memory(&self) -> AppResult<()> {
+        let connection = self.connection()?;
+        let _ = connection.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        connection.execute_batch("PRAGMA shrink_memory;")?;
+        Ok(())
+    }
+}
+
+fn configure_memory_bounds(connection: &Connection) -> AppResult<()> {
+    connection.pragma_update(None, "cache_size", -2000)?;
+    connection.pragma_update(None, "temp_store", "FILE")?;
+    connection.pragma_update(None, "journal_size_limit", 8_388_608_i64)?;
+    Ok(())
+}
+
+fn collect_all_blob_paths(connection: &Connection) -> AppResult<HashSet<String>> {
+    let mut statement = connection
+        .prepare("SELECT DISTINCT blob_path FROM clip_flavors WHERE blob_path IS NOT NULL")?;
+    let paths = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    Ok(paths)
+}
+
+fn resolve_flavor_payload(
+    blobs: Option<&BlobStore>,
+    inline_data: Option<Vec<u8>>,
+    blob_path: Option<String>,
+) -> AppResult<Vec<u8>> {
+    if let Some(payload) = inline_data {
+        return Ok(payload);
+    }
+    let Some(key) = blob_path else {
+        return Err(AppError::Storage("clip flavor has no payload".into()));
+    };
+    let blobs = blobs.ok_or_else(|| AppError::Storage("external blob store unavailable".into()))?;
+    blobs.read(&key)
+}
+
+fn cleanup_unreferenced_blobs(
+    connection: &Connection,
+    blobs: Option<&BlobStore>,
+    candidates: Vec<String>,
+) {
+    let Some(blobs) = blobs else {
+        return;
+    };
+    for key in candidates {
+        let referenced = connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM clip_flavors WHERE blob_path = ?1)",
+                [&key],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap_or(true);
+        if !referenced {
+            blobs.remove(&key);
+        }
     }
 }
 
@@ -465,6 +685,7 @@ fn summary_from_row(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
             .with_timezone(&Utc),
         byte_size: row.get(6)?,
         metadata: serde_json::from_str(&metadata_text).map_err(conversion_error)?,
+        thumbnail_url: None,
     })
 }
 
@@ -1013,5 +1234,131 @@ mod tests {
         ));
         drop(first);
         assert!(Database::open(&path).is_ok());
+    }
+
+    #[test]
+    fn large_flavors_spill_to_external_blobs_with_refcounted_cleanup() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("clips.db");
+        let database = Database::open(&path).unwrap();
+        let large_payload = vec![0xAB; INLINE_BLOB_THRESHOLD + 4096];
+
+        let mut first = sample("large-1", Utc::now());
+        first.content_type = ContentType::Image;
+        first.plain_text = None;
+        first.flavors = vec![Flavor {
+            format: "image/png".into(),
+            payload: large_payload.clone(),
+        }];
+        let first_id = database.capture_clip(&first).unwrap();
+
+        let mut second = first.clone();
+        second.content_hash = "hash-large-2".into();
+        let second_id = database.capture_clip(&second).unwrap();
+
+        let (inline_is_null, blob_path): (bool, Option<String>) = database
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT inline_data IS NULL, blob_path FROM clip_flavors WHERE clip_id = ?1",
+                [&first_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert!(inline_is_null);
+        let blob_path = blob_path.unwrap();
+        let blob_file = path.with_extension("blobs").join(&blob_path);
+        assert!(blob_file.is_file());
+        assert_eq!(
+            database
+                .get_flavor(&first_id, "image/png")
+                .unwrap()
+                .unwrap()
+                .payload,
+            large_payload
+        );
+        assert_eq!(
+            database
+                .get_flavor_location(&first_id, "image/png")
+                .unwrap(),
+            Some(FlavorData::File(blob_file.clone()))
+        );
+
+        // Deleting one clip preserves the shared deduplicated blob file.
+        database.delete_clip(&first_id).unwrap();
+        assert!(blob_file.is_file());
+        assert_eq!(
+            database.get_flavors(&second_id).unwrap()[0].payload,
+            large_payload
+        );
+
+        // Deleting the last clip removes the blob file.
+        database.delete_clip(&second_id).unwrap();
+        assert!(!blob_file.exists());
+    }
+
+    #[test]
+    fn legacy_inline_large_blobs_remain_readable_and_clear_prunes_unfavorited_blobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("clips.db");
+        let database = Database::open(&path).unwrap();
+        let large_payload = vec![0xCD; INLINE_BLOB_THRESHOLD + 2048];
+        let mut fav = sample("fav-large", Utc::now());
+        fav.flavors = vec![Flavor {
+            format: "image/png".into(),
+            payload: large_payload.clone(),
+        }];
+        let fav_id = database.capture_clip(&fav).unwrap();
+        database.set_favorite(&fav_id, true).unwrap();
+
+        let mut non_fav = sample("drop-large", Utc::now());
+        non_fav.flavors = vec![Flavor {
+            format: "image/png".into(),
+            payload: vec![0xEF; INLINE_BLOB_THRESHOLD + 2048],
+        }];
+        let non_fav_id = database.capture_clip(&non_fav).unwrap();
+
+        // Simulate a legacy row stored inline despite exceeding INLINE_BLOB_THRESHOLD.
+        let mut legacy = sample("legacy-inline", Utc::now());
+        legacy.flavors = Vec::new();
+        let legacy_id = database.capture_clip(&legacy).unwrap();
+        database
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO clip_flavors(clip_id, format, inline_data, blob_path, byte_size) VALUES (?1, 'image/png', ?2, NULL, ?3)",
+                params![legacy_id, large_payload, large_payload.len() as i64],
+            )
+            .unwrap();
+        assert_eq!(
+            database
+                .get_flavor_location(&legacy_id, "image/png")
+                .unwrap(),
+            Some(FlavorData::Inline(large_payload.clone()))
+        );
+
+        let fav_blob: String = database
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT blob_path FROM clip_flavors WHERE clip_id = ?1",
+                [&fav_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let drop_blob: String = database
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT blob_path FROM clip_flavors WHERE clip_id = ?1",
+                [&non_fav_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+
+        assert_eq!(database.clear().unwrap(), 2);
+        assert!(path.with_extension("blobs").join(&fav_blob).is_file());
+        assert!(!path.with_extension("blobs").join(&drop_blob).exists());
+        database.reclaim_memory().unwrap();
     }
 }

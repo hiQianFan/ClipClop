@@ -1,23 +1,54 @@
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, Mutex, MutexGuard,
+};
 
 use chrono::{DateTime, Duration, Utc};
+use serde::Serialize;
 
 use crate::error::AppResult;
-use crate::storage::Database;
+use crate::storage::{Database, FlavorData};
 
-use super::{ClipDetail, ContentType, Flavor, HistoryFacets, HistoryPage, HistoryQuery, NewClip};
+use super::{
+    ClipDetail, ClipSummary, ContentType, Flavor, HistoryFacets, HistoryPage, HistoryQuery, NewClip,
+};
 
 #[derive(Clone)]
 pub struct HistoryService {
     database: Arc<Database>,
     lifecycle: Arc<Mutex<()>>,
+    revision: Arc<AtomicU64>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct HistoryChange {
+    pub revision: u64,
+    pub kind: String,
+    pub ids: Vec<String>,
 }
 
 impl HistoryService {
     pub fn new(database: Arc<Database>) -> Self {
+        Self::with_revision(database, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn with_revision(database: Arc<Database>, revision: Arc<AtomicU64>) -> Self {
         Self {
             database,
             lifecycle: Arc::new(Mutex::new(())),
+            revision,
+        }
+    }
+
+    pub fn publish(
+        &self,
+        kind: impl Into<String>,
+        ids: impl IntoIterator<Item = String>,
+    ) -> HistoryChange {
+        HistoryChange {
+            revision: self.revision.fetch_add(1, Ordering::Relaxed) + 1,
+            kind: kind.into(),
+            ids: ids.into_iter().collect(),
         }
     }
 
@@ -50,8 +81,20 @@ impl HistoryService {
         self.database.get_clip(id)
     }
 
+    pub fn summary(&self, id: &str) -> AppResult<ClipSummary> {
+        self.database.get_summary(id)
+    }
+
     pub fn flavors(&self, id: &str) -> AppResult<Vec<Flavor>> {
         self.database.get_flavors(id)
+    }
+
+    pub fn flavor(&self, id: &str, format: &str) -> AppResult<Option<Flavor>> {
+        self.database.get_flavor(id, format)
+    }
+
+    pub fn flavor_location(&self, id: &str, format: &str) -> AppResult<Option<FlavorData>> {
+        self.database.get_flavor_location(id, format)
     }
 
     pub fn content_type(&self, id: &str) -> AppResult<ContentType> {
@@ -80,6 +123,14 @@ impl HistoryService {
 
     pub fn clear(&self) -> AppResult<u64> {
         self.database.clear()
+    }
+
+    pub(crate) fn clear_candidate_ids(&self) -> AppResult<Vec<String>> {
+        self.database.clear_candidate_ids()
+    }
+
+    pub fn reclaim_memory(&self) -> AppResult<()> {
+        self.database.reclaim_memory()
     }
 
     pub fn retention_cutoff(retention_days: u32) -> DateTime<Utc> {

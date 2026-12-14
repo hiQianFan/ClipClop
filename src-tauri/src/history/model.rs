@@ -117,6 +117,8 @@ pub struct ClipSummary {
     pub last_used_at: DateTime<Utc>,
     pub byte_size: u64,
     pub metadata: ClipMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -206,6 +208,7 @@ mod tests {
                     file_sizes: vec![Some(12)],
                     ..Default::default()
                 },
+                thumbnail_url: None,
             },
             plain_text: None,
             flavors: vec![FlavorInfo {
