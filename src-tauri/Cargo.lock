@@ -629,7 +629,7 @@ dependencies = [
 
 [[package]]
 name = "clipclop"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "active-win-pos-rs",
  "appkit-nsworkspace-bindings",
