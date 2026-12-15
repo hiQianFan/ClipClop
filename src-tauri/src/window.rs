@@ -681,25 +681,37 @@ mod tests {
         use super::IdleReclaimState;
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
-            Arc,
+            mpsc, Arc,
         };
         use std::time::Duration;
 
         let reclaim = IdleReclaimState::default();
         let hits = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel();
         let hits_for_cancel = hits.clone();
-        reclaim.schedule(Duration::from_millis(60), move || {
+        let tx_for_cancel = tx.clone();
+        reclaim.schedule(Duration::from_millis(150), move || {
             hits_for_cancel.fetch_add(1, Ordering::SeqCst);
+            let _ = tx_for_cancel.send("cancelled");
         });
         reclaim.cancel();
-        std::thread::sleep(Duration::from_millis(90));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(200)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 0);
 
         let hits_for_fire = hits.clone();
+        let tx_for_fire = tx.clone();
         reclaim.schedule(Duration::from_millis(20), move || {
             hits_for_fire.fetch_add(1, Ordering::SeqCst);
+            let _ = tx_for_fire.send("fired");
         });
-        std::thread::sleep(Duration::from_millis(80));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok("fired"));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_millis(80)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 }
