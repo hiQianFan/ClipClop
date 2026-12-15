@@ -3,7 +3,7 @@ name = "clipclop"
 version = "0.13.0"
 description = "A lightweight, offline-first, cross-platform clipboard history tool."
 edition = "2021"
-license = "MIT"
+license = "AGPL-3.0-only"
 repository = "https://github.com/hiQianFan/ClipClop"
 homepage = "https://github.com/hiQianFan/ClipClop"
 
