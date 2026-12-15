@@ -93,7 +93,7 @@ jobs:
       matrix:
         include:
           - name: macOS Universal DMG
-            os: macos-14
+            os: macos-15
             rust_targets: aarch64-apple-darwin,x86_64-apple-darwin
             # The app target produces the signed .app.tar.gz updater artifact;
             # dmg alone is installable but is not an updater-enabled target.
